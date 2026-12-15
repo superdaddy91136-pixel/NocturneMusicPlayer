@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,7 +91,7 @@ fun SearchScreen(
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
     val focusManager = LocalFocusManager.current
-    var selectedCategory by remember { mutableStateOf(SearchFilterCategory.ALL) }
+    var selectedCategory by rememberSaveable { mutableStateOf(SearchFilterCategory.ALL) }
 
     Column(
         modifier = modifier
@@ -157,14 +158,12 @@ fun SearchScreen(
         Spacer(modifier = Modifier.height(10.dp))
 
         // Filter category pills
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp),
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            SearchFilterCategory.entries.forEach { category ->
+            items(SearchFilterCategory.entries) { category ->
                 val active = category == selectedCategory
                 Box(
                     modifier = Modifier
@@ -209,8 +208,11 @@ fun SearchScreen(
                                 Row(
                                     modifier = Modifier
                                         .matteSurface(RoundedCornerShape(50))
-                                        .clickable { onQueryChange(historyQuery) }
-                                        .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                        .clickable {
+                                            focusManager.clearFocus()
+                                            onQueryChange(historyQuery)
+                                        }
+                                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
@@ -225,15 +227,21 @@ fun SearchScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = NocturnePalette.TextPrimary
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Delete",
-                                        tint = NocturnePalette.TextMuted,
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Box(
                                         modifier = Modifier
-                                            .size(15.dp)
+                                            .clip(RoundedCornerShape(50))
                                             .clickable { onRemoveHistoryQuery(historyQuery) }
-                                    )
+                                            .padding(6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Delete",
+                                            tint = NocturnePalette.TextMuted,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -254,31 +262,48 @@ fun SearchScreen(
                         }
                     }
                 }
-            } else if (searchResults.isEmpty) {
-                item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(36.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "No matches found for \"$query\".",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = NocturnePalette.TextSecondary
-                        )
+            } else {
+                val showSongs = (selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.SONGS) &&
+                    searchResults.songs.isNotEmpty()
+                val showAlbums = (selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.ALBUMS) &&
+                    searchResults.albums.isNotEmpty()
+                val showArtists = (selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.ARTISTS) &&
+                    searchResults.artists.isNotEmpty()
+                val showPlaylists = (selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.PLAYLISTS) &&
+                    searchResults.playlists.isNotEmpty()
+                val showGenres = (selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.GENRES) &&
+                    searchResults.genres.isNotEmpty()
+                val hasVisibleResults = showSongs || showAlbums || showArtists || showPlaylists || showGenres
+
+                if (!hasVisibleResults) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (selectedCategory == SearchFilterCategory.ALL) {
+                                    "No matches found for \"$query\"."
+                                } else {
+                                    "No ${selectedCategory.label.lowercase()} found for \"$query\"."
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = NocturnePalette.TextSecondary
+                            )
+                        }
                     }
                 }
-            } else {
+
                 // Songs section
-                if ((selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.SONGS) &&
-                    searchResults.songs.isNotEmpty()
-                ) {
+                if (showSongs) {
                     item {
                         SectionHeader(
                             title = "Songs (${searchResults.songs.size})",
                             actionLabel = "Play Matches",
                             onActionClick = {
+                                focusManager.clearFocus()
                                 onCommitSearch(query)
                                 onPlaySongs(searchResults.songs, 0, false)
                             }
@@ -293,19 +318,21 @@ fun SearchScreen(
                             isCurrentSong = currentSong?.id == song.id,
                             isPlaying = isPlaying,
                             onClick = {
+                                focusManager.clearFocus()
                                 onCommitSearch(query)
                                 onPlaySongs(searchResults.songs, idx, false)
                             },
                             onFavoriteClick = { onToggleSongFavorite(song) },
-                            onMoreClick = { onOpenTrackContext(song) }
+                            onMoreClick = {
+                                focusManager.clearFocus()
+                                onOpenTrackContext(song)
+                            }
                         )
                     }
                 }
 
                 // Albums section
-                if ((selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.ALBUMS) &&
-                    searchResults.albums.isNotEmpty()
-                ) {
+                if (showAlbums) {
                     item {
                         Spacer(modifier = Modifier.height(12.dp))
                         SectionHeader(title = "Albums (${searchResults.albums.size})")
@@ -317,6 +344,7 @@ fun SearchScreen(
                                 AlbumArtworkCard(
                                     album = album,
                                     onClick = {
+                                        focusManager.clearFocus()
                                         onCommitSearch(query)
                                         onOpenAlbum(album.id)
                                     },
@@ -328,9 +356,7 @@ fun SearchScreen(
                 }
 
                 // Artists section
-                if ((selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.ARTISTS) &&
-                    searchResults.artists.isNotEmpty()
-                ) {
+                if (showArtists) {
                     item {
                         Spacer(modifier = Modifier.height(12.dp))
                         SectionHeader(title = "Artists (${searchResults.artists.size})")
@@ -342,6 +368,7 @@ fun SearchScreen(
                                 ArtistArtworkCard(
                                     artist = artist,
                                     onClick = {
+                                        focusManager.clearFocus()
                                         onCommitSearch(query)
                                         onOpenArtist(artist.id)
                                     },
@@ -353,9 +380,7 @@ fun SearchScreen(
                 }
 
                 // Playlists section
-                if ((selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.PLAYLISTS) &&
-                    searchResults.playlists.isNotEmpty()
-                ) {
+                if (showPlaylists) {
                     item {
                         Spacer(modifier = Modifier.height(12.dp))
                         SectionHeader(title = "Playlists (${searchResults.playlists.size})")
@@ -364,10 +389,12 @@ fun SearchScreen(
                         PlaylistCard(
                             playlist = playlist,
                             onClick = {
+                                focusManager.clearFocus()
                                 onCommitSearch(query)
                                 onOpenPlaylist(playlist.id)
                             },
                             onPlayClick = {
+                                focusManager.clearFocus()
                                 onCommitSearch(query)
                                 if (playlist.songs.isNotEmpty()) {
                                     onPlaySongs(playlist.songs, 0, false)
@@ -379,22 +406,23 @@ fun SearchScreen(
                 }
 
                 // Genres section
-                if ((selectedCategory == SearchFilterCategory.ALL || selectedCategory == SearchFilterCategory.GENRES) &&
-                    searchResults.genres.isNotEmpty()
-                ) {
+                if (showGenres) {
                     item {
                         Spacer(modifier = Modifier.height(12.dp))
                         SectionHeader(title = "Genres (${searchResults.genres.size})")
                     }
-                    items(searchResults.genres, key = { "search_ge_${it.name}" }) { genre ->
+                    itemsIndexed(searchResults.genres, key = { idx, g -> "search_ge_${g.name}_$idx" }) { _, genre ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 20.dp, vertical = 4.dp)
                                 .matteSurface(RoundedCornerShape(14.dp))
                                 .clickable {
+                                    focusManager.clearFocus()
                                     onCommitSearch(query)
-                                    onPlaySongs(genre.songs, 0, false)
+                                    if (genre.songs.isNotEmpty()) {
+                                        onPlaySongs(genre.songs, 0, false)
+                                    }
                                 }
                                 .padding(14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,

@@ -18,7 +18,7 @@ import androidx.room.RoomDatabase
         CustomArtworkEntity::class
     ],
     version = 3,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class NocturneDatabase : RoomDatabase() {
     abstract fun musicDao(): MusicDao

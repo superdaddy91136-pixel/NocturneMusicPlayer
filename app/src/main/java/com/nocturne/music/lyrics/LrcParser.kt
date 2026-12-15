@@ -80,6 +80,25 @@ object LrcParser {
             val words = mutableListOf<LyricsWord>()
             val cleanText = if (wordMatches.isNotEmpty()) {
                 val sb = StringBuilder()
+                val leadingPrefix = contentPart.substring(0, wordMatches.first().range.first)
+                if (leadingPrefix.isNotEmpty() && leadingTimestamps.size == 1) {
+                    val firstTagStart = parseTimestampParts(
+                        wordMatches.first().groupValues[1],
+                        wordMatches.first().groupValues[2],
+                        wordMatches.first().groupValues[3]
+                    )
+                    val lineStart = leadingTimestamps.first()
+                    sb.append(leadingPrefix)
+                    words.add(
+                        LyricsWord(
+                            text = leadingPrefix,
+                            startTimeMs = lineStart,
+                            endTimeMs = firstTagStart.coerceAtLeast(lineStart + 60L)
+                        )
+                    )
+                } else if (leadingPrefix.isNotEmpty()) {
+                    sb.append(leadingPrefix)
+                }
                 for (i in wordMatches.indices) {
                     val wm = wordMatches[i]
                     val startMs = parseTimestampParts(wm.groupValues[1], wm.groupValues[2], wm.groupValues[3])
@@ -155,7 +174,7 @@ object LrcParser {
         if (rawEntries.isEmpty()) {
             val plainLines = normalized.lines()
                 .map { it.trim() }
-                .filter { it.isNotEmpty() && !METADATA_TAG_REGEX.matches(it) }
+                .filter { it.isNotEmpty() && !METADATA_TAG_REGEX.matches(it) && !OFFSET_TAG_REGEX.matches(it) }
                 .mapIndexed { idx, lineText ->
                     LyricsLine(
                         index = idx,
@@ -181,10 +200,18 @@ object LrcParser {
         val merged = mutableListOf<ParsedRawLine>()
         for (item in sorted) {
             val last = merged.lastOrNull()
-            if (last != null && last.startTimeMs == item.startTimeMs && last.text.isNotBlank() && item.text.isNotBlank()) {
-                merged[merged.lastIndex] = last.copy(
-                    translation = if (last.translation == null) item.text else "${last.translation}\n${item.text}"
-                )
+            if (last != null && last.startTimeMs == item.startTimeMs) {
+                when {
+                    last.text.isNotBlank() && item.text.isNotBlank() -> {
+                        merged[merged.lastIndex] = last.copy(
+                            translation = if (last.translation == null) item.text else "${last.translation}\n${item.text}"
+                        )
+                    }
+                    last.text.isBlank() && item.text.isNotBlank() -> {
+                        merged[merged.lastIndex] = item
+                    }
+                    else -> Unit
+                }
             } else {
                 merged.add(item)
             }
@@ -197,7 +224,7 @@ object LrcParser {
             } else {
                 item.startTimeMs + 6000L
             }
-            val endTime = nextStart.coerceAtLeast(item.startTimeMs + 300L)
+            val endTime = nextStart.coerceAtLeast(item.startTimeMs)
             val tunedWords = if (item.words.isNotEmpty()) {
                 anyWordSync = true
                 item.words.mapIndexed { wIdx, w ->

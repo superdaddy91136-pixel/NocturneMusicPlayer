@@ -18,6 +18,9 @@ interface MusicDao {
     @Query("SELECT * FROM songs")
     suspend fun getAllSongsOnce(): List<SongEntity>
 
+    @Query("SELECT id FROM songs")
+    suspend fun getAllSongIdsOnce(): List<Long>
+
     @Query("SELECT * FROM songs WHERE id = :songId LIMIT 1")
     suspend fun getSongById(songId: Long): SongEntity?
 
@@ -39,11 +42,51 @@ interface MusicDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSongs(songs: List<SongEntity>)
 
+    @Query("DELETE FROM songs WHERE id IN (:songIds)")
+    suspend fun deleteSongsByIds(songIds: List<Long>)
+
     @Query("DELETE FROM songs WHERE id NOT IN (:validIds)")
     suspend fun deleteSongsNotIn(validIds: List<Long>)
 
     @Query("DELETE FROM songs")
     suspend fun clearAllSongs()
+
+    @Transaction
+    suspend fun syncScannedSongs(scannedSongs: List<SongEntity>) {
+        val freshExisting = getAllSongsOnce().associateBy { it.id }
+        val merged = scannedSongs.map { scanned ->
+            val current = freshExisting[scanned.id]
+            if (current == null) {
+                scanned
+            } else {
+                val fileChanged = current.dateModifiedSec != scanned.dateModifiedSec ||
+                    current.sizeBytes != scanned.sizeBytes
+                scanned.copy(
+                    isFavorite = current.isFavorite,
+                    playCount = current.playCount,
+                    lastPlayedAtMs = current.lastPlayedAtMs,
+                    bitrateKbps = if (!fileChanged && current.bitrateKbps > 0) current.bitrateKbps else scanned.bitrateKbps,
+                    sampleRateHz = if (!fileChanged && current.sampleRateHz > 0) current.sampleRateHz else scanned.sampleRateHz,
+                    channels = if (!fileChanged && current.channels > 0) current.channels else scanned.channels,
+                    replayGainDb = if (!fileChanged && current.replayGainDb != 0f) current.replayGainDb else scanned.replayGainDb,
+                    customTitleOverride = current.customTitleOverride,
+                    customArtistOverride = current.customArtistOverride,
+                    customAlbumOverride = current.customAlbumOverride,
+                    customGenreOverride = current.customGenreOverride,
+                    customYearOverride = current.customYearOverride,
+                    customArtworkUpdatedAtMs = current.customArtworkUpdatedAtMs
+                )
+            }
+        }
+        if (merged.isNotEmpty()) {
+            merged.chunked(500).forEach { upsertSongs(it) }
+            val validIds = merged.mapTo(HashSet(merged.size)) { it.id }
+            val staleIds = freshExisting.keys.filter { it !in validIds }
+            staleIds.chunked(500).forEach { deleteSongsByIds(it) }
+        } else {
+            clearAllSongs()
+        }
+    }
 
     @Query("SELECT id FROM songs WHERE lastPlayedAtMs > 0 ORDER BY lastPlayedAtMs DESC LIMIT :limit")
     suspend fun getRecentlyPlayedSongIdsOnce(limit: Int = 8): List<Long>
@@ -118,6 +161,12 @@ interface MusicDao {
     @Query("SELECT * FROM playlist_songs WHERE playlistId = :playlistId ORDER BY position ASC")
     suspend fun getPlaylistCrossRefsOnce(playlistId: Long): List<PlaylistSongCrossRef>
 
+    @Query("SELECT * FROM playlist_songs")
+    suspend fun getAllPlaylistCrossRefsOnce(): List<PlaylistSongCrossRef>
+
+    @Query("SELECT COUNT(*) FROM playlist_songs WHERE playlistId = :playlistId AND songId = :songId")
+    suspend fun countSongInPlaylist(playlistId: Long, songId: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlaylist(playlist: PlaylistEntity): Long
 
@@ -127,11 +176,20 @@ interface MusicDao {
     @Query("UPDATE playlists SET name = :name, description = :description, updatedAtMs = :updatedAtMs WHERE playlistId = :playlistId")
     suspend fun renamePlaylist(playlistId: Long, name: String, description: String, updatedAtMs: Long)
 
+    @Query("UPDATE playlists SET updatedAtMs = :updatedAtMs WHERE playlistId = :playlistId")
+    suspend fun touchPlaylist(playlistId: Long, updatedAtMs: Long)
+
     @Query("DELETE FROM playlists WHERE playlistId = :playlistId")
     suspend fun deletePlaylistById(playlistId: Long)
 
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId")
     suspend fun clearPlaylistSongs(playlistId: Long)
+
+    @Transaction
+    suspend fun deletePlaylistAndSongs(playlistId: Long) {
+        clearPlaylistSongs(playlistId)
+        deletePlaylistById(playlistId)
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlaylistSongCrossRef(crossRef: PlaylistSongCrossRef)
@@ -145,12 +203,31 @@ interface MusicDao {
     @Query("SELECT COALESCE(MAX(position), -1) FROM playlist_songs WHERE playlistId = :playlistId")
     suspend fun getMaxPositionInPlaylist(playlistId: Long): Int
 
+    @Transaction
+    suspend fun replacePlaylistSongs(
+        playlistId: Long,
+        crossRefs: List<PlaylistSongCrossRef>,
+        updatedAtMs: Long
+    ) {
+        clearPlaylistSongs(playlistId)
+        if (crossRefs.isNotEmpty()) {
+            insertPlaylistSongCrossRefs(crossRefs)
+        }
+        touchPlaylist(playlistId, updatedAtMs)
+    }
+
+    @Query("UPDATE songs SET isFavorite = 1 WHERE id IN (:songIds)")
+    suspend fun markSongsFavorite(songIds: List<Long>)
+
     // Play History
     @Query("SELECT * FROM play_history ORDER BY playedAtMs DESC LIMIT :limit")
     fun observePlayHistory(limit: Int = 100): Flow<List<PlayHistoryEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertPlayHistory(entry: PlayHistoryEntity)
+    suspend fun insertPlayHistory(entry: PlayHistoryEntity): Long
+
+    @Query("UPDATE play_history SET listenedDurationMs = :listenedDurationMs WHERE historyId = :historyId")
+    suspend fun updatePlayHistoryDuration(historyId: Long, listenedDurationMs: Long)
 
     @Query("DELETE FROM play_history")
     suspend fun clearPlayHistory()
@@ -206,6 +283,9 @@ interface MusicDao {
     // Custom Artwork
     @Query("SELECT * FROM custom_artwork")
     fun observeAllCustomArtwork(): Flow<List<CustomArtworkEntity>>
+
+    @Query("SELECT * FROM custom_artwork")
+    suspend fun getAllCustomArtworkOnce(): List<CustomArtworkEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCustomArtwork(entity: CustomArtworkEntity)

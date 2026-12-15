@@ -29,6 +29,8 @@ import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,7 +40,13 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +68,7 @@ fun SettingsScreen(
     excludedFolders: List<String>,
     cachedLyricsCount: Int,
     totalSongsCount: Int,
+    isScanning: Boolean = false,
     onBack: () -> Unit,
     onOpenEqualizerSheet: () -> Unit,
     onOpenAppIconPicker: () -> Unit,
@@ -135,20 +144,24 @@ fun SettingsScreen(
                     onCheckedChange = onSetGaplessPlayback
                 )
                 Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                    var crossfadeSlider by remember(userSettings.crossfadeDurationSec) {
+                        mutableFloatStateOf(userSettings.crossfadeDurationSec.toFloat())
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Crossfade Duration", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = if (userSettings.crossfadeDurationSec == 0) "Off" else "${userSettings.crossfadeDurationSec} sec",
+                            text = if (crossfadeSlider.roundToInt() == 0) "Off" else "${crossfadeSlider.roundToInt()} sec",
                             style = MaterialTheme.typography.labelLarge,
                             color = atmosphere.primaryAccent
                         )
                     }
                     Slider(
-                        value = userSettings.crossfadeDurationSec.toFloat(),
-                        onValueChange = { onSetCrossfadeSec(it.roundToInt()) },
+                        value = crossfadeSlider,
+                        onValueChange = { crossfadeSlider = it },
+                        onValueChangeFinished = { onSetCrossfadeSec(crossfadeSlider.roundToInt()) },
                         valueRange = 0f..12f,
                         steps = 11,
                         colors = SliderDefaults.colors(
@@ -224,20 +237,24 @@ fun SettingsScreen(
 
                 if (userSettings.volumeNormalization) {
                     Column(modifier = Modifier.padding(top = 6.dp)) {
+                        var preampSlider by remember(userSettings.normalizationPreampDb) {
+                            mutableFloatStateOf(userSettings.normalizationPreampDb)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("Normalization Preamp Gain", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = String.format("%+.1f dB", userSettings.normalizationPreampDb),
+                                text = String.format(java.util.Locale.US, "%+.1f dB", preampSlider),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = atmosphere.primaryAccent
                             )
                         }
                         Slider(
-                            value = userSettings.normalizationPreampDb,
-                            onValueChange = { onSetPreampDb((it * 2f).roundToInt() / 2f) },
+                            value = preampSlider,
+                            onValueChange = { preampSlider = (it * 2f).roundToInt() / 2f },
+                            onValueChangeFinished = { onSetPreampDb(preampSlider) },
                             valueRange = -6f..6f,
                             colors = SliderDefaults.colors(
                                 thumbColor = atmosphere.primaryAccent,
@@ -413,29 +430,45 @@ fun SettingsScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
-                            .background(atmosphere.primaryAccent)
-                            .clickable(onClick = onRescanLibrary)
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .background(if (isScanning) NocturnePalette.CharcoalElevated else atmosphere.primaryAccent)
+                            .clickable(enabled = !isScanning, onClick = onRescanLibrary)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text("Rescan Now", style = MaterialTheme.typography.labelLarge, color = NocturnePalette.AmoledBlack)
+                        if (isScanning) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                CircularProgressIndicator(
+                                    color = atmosphere.primaryAccent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text("Scanning…", style = MaterialTheme.typography.labelLarge, color = NocturnePalette.TextPrimary)
+                            }
+                        } else {
+                            Text("Rescan Now", style = MaterialTheme.typography.labelLarge, color = NocturnePalette.AmoledBlack)
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
+                var minDurationSlider by remember(userSettings.minimumTrackDurationSec) {
+                    mutableFloatStateOf(userSettings.minimumTrackDurationSec.toFloat())
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text("Minimum Track Duration Filter", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        text = "${userSettings.minimumTrackDurationSec} sec",
+                        text = "${minDurationSlider.roundToInt()} sec",
                         style = MaterialTheme.typography.labelSmall,
                         color = atmosphere.primaryAccent
                     )
                 }
                 Slider(
-                    value = userSettings.minimumTrackDurationSec.toFloat(),
-                    onValueChange = { onSetMinTrackDurationSec(it.roundToInt()) },
+                    value = minDurationSlider,
+                    onValueChange = { minDurationSlider = it },
+                    onValueChangeFinished = { onSetMinTrackDurationSec(minDurationSlider.roundToInt()) },
                     valueRange = 0f..90f,
                     colors = SliderDefaults.colors(
                         thumbColor = atmosphere.primaryAccent,
@@ -490,21 +523,62 @@ fun SettingsScreen(
 
         // 6. Storage & Cache Management
         item {
+            var pendingConfirmAction by remember { mutableStateOf<String?>(null) }
+
+            pendingConfirmAction?.let { actionType ->
+                val (dialogTitle, dialogBody, onConfirm) = when (actionType) {
+                    "lyrics" -> Triple(
+                        "Clear Lyrics Cache?",
+                        "This removes all cached offline and imported lyrics from the app database.",
+                        onClearLyricsCache
+                    )
+                    "artwork" -> Triple(
+                        "Purge Artwork Cache?",
+                        "This clears cached cover art thumbnails; they will reload on demand.",
+                        onClearArtworkCache
+                    )
+                    else -> Triple(
+                        "Clear Listening History?",
+                        "This clears your chronological listening history log.",
+                        onClearPlayHistory
+                    )
+                }
+                AlertDialog(
+                    onDismissRequest = { pendingConfirmAction = null },
+                    containerColor = NocturnePalette.CharcoalSurface,
+                    title = { Text(dialogTitle, color = NocturnePalette.TextPrimary) },
+                    text = { Text(dialogBody, color = NocturnePalette.TextSecondary) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            pendingConfirmAction = null
+                            onConfirm()
+                        }) {
+                            Text("Confirm", color = NocturnePalette.CrimsonRose)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingConfirmAction = null }) {
+                            Text("Cancel", color = NocturnePalette.TextSecondary)
+                        }
+                    }
+                )
+            }
+
             SettingsGroupCard(title = "Storage & Cache Management", icon = Icons.Rounded.Storage) {
                 SettingsActionButtonRow(
                     title = "Offline Lyrics Cache ($cachedLyricsCount tracks cached)",
                     actionLabel = "Clear Lyrics Cache",
-                    onClick = onClearLyricsCache
+                    onClick = { pendingConfirmAction = "lyrics" }
                 )
                 SettingsActionButtonRow(
                     title = "Artwork Memory & Disk Cache",
                     actionLabel = "Purge Artwork Cache",
-                    onClick = onClearArtworkCache
+                    onClick = { pendingConfirmAction = "artwork" }
                 )
                 SettingsActionButtonRow(
                     title = "Listening History Log",
                     actionLabel = "Clear History",
-                    onClick = onClearPlayHistory
+                    onClick = { pendingConfirmAction = "history" }
                 )
             }
         }
@@ -593,13 +667,23 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(text = title, style = MaterialTheme.typography.titleMedium, color = NocturnePalette.TextPrimary)
-            Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = NocturnePalette.TextSecondary)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = if (enabled) NocturnePalette.TextPrimary else NocturnePalette.TextDisabled
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (enabled) NocturnePalette.TextSecondary else NocturnePalette.TextDisabled
+            )
         }
         Switch(
             checked = checked,

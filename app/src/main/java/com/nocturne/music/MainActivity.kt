@@ -1,7 +1,9 @@
 package com.nocturne.music
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -57,11 +60,13 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
+import androidx.activity.result.IntentSenderRequest
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -73,6 +78,7 @@ import com.nocturne.music.designsystem.liquidGlassPanel
 import com.nocturne.music.model.Playlist
 import com.nocturne.music.model.Song
 import com.nocturne.music.ui.components.AddToPlaylistDialog
+import com.nocturne.music.ui.components.BatchAddToPlaylistDialog
 import com.nocturne.music.ui.components.CreateOrRenamePlaylistDialog
 import com.nocturne.music.ui.components.EqualizerBottomSheet
 import com.nocturne.music.ui.components.ManualLyricsEditorDialog
@@ -100,41 +106,72 @@ import dagger.hilt.android.AndroidEntryPoint
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
+    private val pendingExternalAudioUri = kotlinx.coroutines.flow.MutableStateFlow<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleIncomingAudioIntent(intent)
 
         setContent {
             val viewModel: NocturneViewModel = hiltViewModel()
             val atmosphere by viewModel.artworkAtmosphere.collectAsStateWithLifecycle()
             val userSettings by viewModel.userSettings.collectAsStateWithLifecycle()
-            
+
             val requiredAudioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.READ_MEDIA_AUDIO
             } else {
                 Manifest.permission.READ_EXTERNAL_STORAGE
             }
 
-            val hasAudioPermission = ContextCompat.checkSelfPermission(
-                this,
-                requiredAudioPermission
-            ) == PackageManager.PERMISSION_GRANTED
-            
-            splashScreen.setKeepOnScreenCondition {
-                hasAudioPermission && !userSettings.hasCompletedInitialScan
+            val latestHasPermission = remember {
+                mutableStateOf(
+                    ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        requiredAudioPermission
+                    ) == PackageManager.PERMISSION_GRANTED
+                )
+            }
+            val latestCompletedInitialScan = remember { mutableStateOf(userSettings.hasCompletedInitialScan) }
+            latestCompletedInitialScan.value = userSettings.hasCompletedInitialScan
+
+            androidx.compose.runtime.DisposableEffect(Unit) {
+                splashScreen.setKeepOnScreenCondition {
+                    latestHasPermission.value && !latestCompletedInitialScan.value
+                }
+                onDispose {}
             }
 
             NocturneTheme(atmosphere = atmosphere) {
-                NocturneRootApp(viewModel = viewModel)
+                val externalUri by pendingExternalAudioUri.collectAsStateWithLifecycle()
+                NocturneRootApp(
+                    viewModel = viewModel,
+                    externalAudioUri = externalUri,
+                    onConsumeExternalAudioUri = { pendingExternalAudioUri.value = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingAudioIntent(intent)
+    }
+
+    private fun handleIncomingAudioIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            intent.data?.let { pendingExternalAudioUri.value = it }
         }
     }
 }
 
 @Composable
 fun NocturneRootApp(
-    viewModel: NocturneViewModel
+    viewModel: NocturneViewModel,
+    externalAudioUri: Uri? = null,
+    onConsumeExternalAudioUri: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -146,6 +183,7 @@ fun NocturneRootApp(
     val albums by viewModel.albums.collectAsStateWithLifecycle()
     val artists by viewModel.artists.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val smartPlaylists by viewModel.smartPlaylists.collectAsStateWithLifecycle()
     val genres by viewModel.genres.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
 
@@ -154,9 +192,12 @@ fun NocturneRootApp(
     val pinnedAlbums by viewModel.pinnedAlbums.collectAsStateWithLifecycle()
     val favoriteArtists by viewModel.favoriteArtists.collectAsStateWithLifecycle()
     val recentlyPlayed by viewModel.recentlyPlayed.collectAsStateWithLifecycle()
+    val recentQuickPicks by viewModel.recentQuickPicks.collectAsStateWithLifecycle()
     val recentlyAdded by viewModel.recentlyAdded.collectAsStateWithLifecycle()
     val mostPlayed by viewModel.mostPlayed.collectAsStateWithLifecycle()
     val listeningHistory by viewModel.listeningHistory.collectAsStateWithLifecycle()
+    val selectedStatsPeriod by viewModel.selectedStatsPeriod.collectAsStateWithLifecycle()
+    val listeningStats by viewModel.listeningStats.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val excludedFolders by viewModel.excludedFolders.collectAsStateWithLifecycle()
     val cachedLyricsCount by viewModel.cachedLyricsCount.collectAsStateWithLifecycle()
@@ -167,17 +208,29 @@ fun NocturneRootApp(
     val currentLyrics by viewModel.currentLyrics.collectAsStateWithLifecycle()
     val isLoadingLyrics by viewModel.isLoadingLyrics.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val pendingWritePermissionSender by viewModel.pendingWritePermissionSender.collectAsStateWithLifecycle()
 
     var currentDestination by rememberSaveable { mutableStateOf(PrimaryDestination.HOME) }
     var isNowPlayingExpanded by rememberSaveable { mutableStateOf(false) }
+    var focusLyricsMode by rememberSaveable { mutableStateOf(false) }
     var isSettingsOpen by rememberSaveable { mutableStateOf(false) }
     var isAppIconPickerOpen by rememberSaveable { mutableStateOf(false) }
     var isRecentsOpen by rememberSaveable { mutableStateOf(false) }
+    var isStatsOpen by rememberSaveable { mutableStateOf(false) }
     var isProfileOpen by rememberSaveable { mutableStateOf(false) }
     var isBackupOpen by rememberSaveable { mutableStateOf(false) }
     var externalLibraryDrillDown by remember { mutableStateOf<LibraryDrillDown?>(null) }
     var previousDestinationBeforeDrillDown by remember { mutableStateOf<PrimaryDestination?>(null) }
     var isLibraryDrillDownActive by remember { mutableStateOf(false) }
+
+    val clearSecondaryOverlays: () -> Unit = {
+        isAppIconPickerOpen = false
+        isSettingsOpen = false
+        isRecentsOpen = false
+        isStatsOpen = false
+        isProfileOpen = false
+        isBackupOpen = false
+    }
 
     val openExternalDrillDown: (LibraryDrillDown) -> Unit = { drillDown ->
         if (currentDestination != PrimaryDestination.LIBRARY) {
@@ -198,6 +251,7 @@ fun NocturneRootApp(
     val isSecondaryScreenOpen = isSettingsOpen ||
             isAppIconPickerOpen ||
             isRecentsOpen ||
+            isStatsOpen ||
             isProfileOpen ||
             isBackupOpen ||
             externalLibraryDrillDown != null ||
@@ -206,8 +260,10 @@ fun NocturneRootApp(
     // Interactive Dialogs & Sheets state
     var contextMenuSong by remember { mutableStateOf<Song?>(null) }
     var addToPlaylistSong by remember { mutableStateOf<Song?>(null) }
+    var batchAddPlaylistSongs by remember { mutableStateOf<List<Song>?>(null) }
     var metadataEditSong by remember { mutableStateOf<Song?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var showSaveQueueAsPlaylistDialog by remember { mutableStateOf(false) }
     var playlistToRename by remember { mutableStateOf<Playlist?>(null) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showEqualizerSheet by remember { mutableStateOf(false) }
@@ -215,12 +271,32 @@ fun NocturneRootApp(
     var showManualLyricsDialog by remember { mutableStateOf(false) }
     var editArtworkSong by remember { mutableStateOf<Song?>(null) }
 
-    // Storage Access Framework LRC document picker
+    // Storage Access Framework LRC document picker & exporter
     val lrcPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             viewModel.importLrcFile(uri)
+        }
+    }
+
+    val lrcExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportLyricsToUri(uri)
+        }
+    }
+
+    val writePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onWritePermissionResult(result.resultCode == android.app.Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(pendingWritePermissionSender) {
+        pendingWritePermissionSender?.let { sender ->
+            writePermissionLauncher.launch(IntentSenderRequest.Builder(sender).build())
         }
     }
 
@@ -277,19 +353,33 @@ fun NocturneRootApp(
         }
     }
 
-    BackHandler(enabled = isNowPlayingExpanded || isAppIconPickerOpen || isSettingsOpen || isRecentsOpen || isProfileOpen || isBackupOpen) {
-        when {
-            isNowPlayingExpanded -> isNowPlayingExpanded = false
-            isAppIconPickerOpen -> isAppIconPickerOpen = false
-            isSettingsOpen -> isSettingsOpen = false
-            isRecentsOpen -> isRecentsOpen = false
-            isProfileOpen -> isProfileOpen = false
-            isBackupOpen -> isBackupOpen = false
+    LaunchedEffect(externalAudioUri) {
+        externalAudioUri?.let { uri ->
+            viewModel.playExternalUri(uri)
+            isNowPlayingExpanded = true
+            onConsumeExternalAudioUri()
         }
     }
 
     val drawerState = androidx.compose.material3.rememberDrawerState(initialValue = androidx.compose.material3.DrawerValue.Closed)
     val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
+
+    BackHandler(enabled = drawerState.isOpen) {
+        coroutineScope.launch { drawerState.close() }
+    }
+
+    BackHandler(enabled = !drawerState.isOpen && (isNowPlayingExpanded || isAppIconPickerOpen || isSettingsOpen || isRecentsOpen || isStatsOpen || isProfileOpen || isBackupOpen)) {
+        when {
+            isNowPlayingExpanded && focusLyricsMode -> focusLyricsMode = false
+            isNowPlayingExpanded -> isNowPlayingExpanded = false
+            isAppIconPickerOpen -> isAppIconPickerOpen = false
+            isSettingsOpen -> isSettingsOpen = false
+            isRecentsOpen -> isRecentsOpen = false
+            isStatsOpen -> isStatsOpen = false
+            isProfileOpen -> isProfileOpen = false
+            isBackupOpen -> isBackupOpen = false
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -300,6 +390,7 @@ fun NocturneRootApp(
 
         androidx.compose.material3.ModalNavigationDrawer(
             drawerState = drawerState,
+            gesturesEnabled = !isNowPlayingExpanded && !isSecondaryScreenOpen,
             scrimColor = Color.Black.copy(alpha = 0.6f),
             drawerContent = {
                 androidx.compose.material3.ModalDrawerSheet(
@@ -364,10 +455,26 @@ fun NocturneRootApp(
                     class MenuItem(val icon: ImageVector, val label: String, val action: () -> Unit)
 
                     val menuItems = listOf(
-                        MenuItem(Icons.Rounded.Person, "Edit Profile") { isProfileOpen = true },
-                        MenuItem(Icons.Rounded.Save, "Backup & Restore") { isBackupOpen = true },
-                        MenuItem(Icons.Rounded.History, "Listening History") { isRecentsOpen = true },
-                        MenuItem(Icons.Rounded.Settings, "Settings") { isSettingsOpen = true }
+                        MenuItem(Icons.Rounded.Person, "Edit Profile") {
+                            clearSecondaryOverlays()
+                            isProfileOpen = true
+                        },
+                        MenuItem(Icons.Rounded.Save, "Backup & Restore") {
+                            clearSecondaryOverlays()
+                            isBackupOpen = true
+                        },
+                        MenuItem(Icons.Rounded.History, "Listening History") {
+                            clearSecondaryOverlays()
+                            isRecentsOpen = true
+                        },
+                        MenuItem(Icons.Rounded.BarChart, "Listening Stats") {
+                            clearSecondaryOverlays()
+                            isStatsOpen = true
+                        },
+                        MenuItem(Icons.Rounded.Settings, "Settings") {
+                            clearSecondaryOverlays()
+                            isSettingsOpen = true
+                        }
                     )
 
                     menuItems.forEach { item ->
@@ -395,38 +502,6 @@ fun NocturneRootApp(
             Box(modifier = Modifier.fillMaxSize()) {
                 Scaffold(
                     containerColor = Color.Transparent,
-            snackbarHost = {
-                SnackbarHost(hostState = snackbarHostState) { data ->
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                            .fillMaxWidth()
-                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
-                            .background(NocturnePalette.ObsidianSurface.copy(alpha = 0.9f))
-                            .border(
-                                width = 1.dp,
-                                color = NocturnePalette.EmeraldGlow.copy(alpha = 0.3f),
-                                shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
-                            )
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_music_note),
-                            contentDescription = null,
-                            tint = NocturnePalette.EmeraldGlow,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(
-                            text = data.visuals.message,
-                            color = NocturnePalette.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
-                        )
-                    }
-                }
-            },
             bottomBar = {
                 if (showMiniPlayerAndBottomNav) {
                     Column(
@@ -435,6 +510,7 @@ fun NocturneRootApp(
                         PersistentMiniPlayer(
                             songColor = songColor,
                             playbackState = playbackState,
+                            positionMsFlow = viewModel.playbackPositionMs,
                             onExpandNowPlaying = { isNowPlayingExpanded = true },
                             onTogglePlayPause = viewModel::togglePlayPause,
                             onSkipNext = viewModel::skipToNext,
@@ -447,9 +523,9 @@ fun NocturneRootApp(
                         NocturneBottomNavigationBar(
                             currentRoute = currentDestination.route,
                             onNavigate = { dest ->
-                                isSettingsOpen = false
-                                isRecentsOpen = false
+                                clearSecondaryOverlays()
                                 externalLibraryDrillDown = null
+                                previousDestinationBeforeDrillDown = null
                                 currentDestination = dest
                             }
                         )
@@ -465,7 +541,13 @@ fun NocturneRootApp(
                 if (!hasAudioPermission) {
                     PermissionRationaleOverlay(
                         onGrantClick = {
-                            permissionLauncher.launch(arrayOf(requiredAudioPermission))
+                            val permsToRequest = buildList {
+                                add(requiredAudioPermission)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }.toTypedArray()
+                            permissionLauncher.launch(permsToRequest)
                         },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -491,6 +573,7 @@ fun NocturneRootApp(
                             excludedFolders = excludedFolders,
                             cachedLyricsCount = cachedLyricsCount,
                             totalSongsCount = songs.size,
+                            isScanning = isScanning,
                             onBack = { isSettingsOpen = false },
                             onOpenEqualizerSheet = { showEqualizerSheet = true },
                             onOpenAppIconPicker = { isAppIconPickerOpen = true },
@@ -528,6 +611,24 @@ fun NocturneRootApp(
                         )
                     }
 
+                    isStatsOpen -> {
+                        com.nocturne.music.ui.home.ListeningStatsScreen(
+                            stats = listeningStats,
+                            selectedPeriod = selectedStatsPeriod,
+                            onSelectPeriod = viewModel::setStatsPeriod,
+                            onPlaySong = { song -> viewModel.playSongs(listOf(song), 0, false) },
+                            onOpenAlbum = { albumId ->
+                                isStatsOpen = false
+                                openExternalDrillDown(LibraryDrillDown.AlbumDetail(albumId))
+                            },
+                            onOpenArtist = { artistId ->
+                                isStatsOpen = false
+                                openExternalDrillDown(LibraryDrillDown.ArtistDetail(artistId))
+                            },
+                            onBack = { isStatsOpen = false }
+                        )
+                    }
+
                     isProfileOpen -> {
                         com.nocturne.music.ui.home.ProfileScreen(
                             userSettings = userSettings,
@@ -550,6 +651,7 @@ fun NocturneRootApp(
                         HomeScreen(
                             allSongs = songs,
                             recentlyPlayed = recentlyPlayed,
+                            recentQuickPicks = recentQuickPicks,
                             recentlyAdded = recentlyAdded,
                             mostPlayed = mostPlayed,
                             favoriteSongs = favoriteSongs,
@@ -561,6 +663,9 @@ fun NocturneRootApp(
                             isScanning = isScanning,
                             userSettings = userSettings,
                             onPlaySongs = viewModel::playSongs,
+                            onOpenAlbum = { albumId ->
+                                openExternalDrillDown(LibraryDrillDown.AlbumDetail(albumId))
+                            },
                             onOpenArtist = { artistId ->
                                 openExternalDrillDown(LibraryDrillDown.ArtistDetail(artistId))
                             },
@@ -590,6 +695,8 @@ fun NocturneRootApp(
                             recentlyAdded = recentlyAdded,
                             currentSong = playbackState.currentSong,
                             isPlaying = playbackState.isPlaying,
+                            isScanning = isScanning,
+                            isNowPlayingExpanded = isNowPlayingExpanded,
                             userSettings = userSettings,
                             externalDrillDown = externalLibraryDrillDown,
                             onClearExternalDrillDown = clearExternalDrillDown,
@@ -612,7 +719,12 @@ fun NocturneRootApp(
                             onIncludeFolder = viewModel::includeFolder,
                             onRescanLibrary = viewModel::scanMediaLibrary,
                             onOpenSettings = { isSettingsOpen = true },
-                            onDrillDownActiveChanged = { isLibraryDrillDownActive = it }
+                            onDrillDownActiveChanged = { isLibraryDrillDownActive = it },
+                            smartPlaylists = smartPlaylists,
+                            onPlaySongsNext = viewModel::playSongsNext,
+                            onAddSongsToQueue = viewModel::addSongsToQueue,
+                            onBatchAddToPlaylist = { batchAddPlaylistSongs = it },
+                            onBatchFavorite = viewModel::markSongsFavorite
                         )
                     }
 
@@ -651,34 +763,51 @@ fun NocturneRootApp(
             enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(340)) + fadeIn(tween(260)),
             exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(300)) + fadeOut(tween(220))
         ) {
-            var focusLyricsMode by remember { mutableStateOf(false) }
-            
             Crossfade(
                 targetState = focusLyricsMode,
                 animationSpec = tween(250),
                 label = "nowPlayingFocusCrossfade"
             ) { isFocusMode ->
                 if (isFocusMode) {
+                    val exportLrcTrigger = {
+                        val safeName = (playbackState.currentSong?.title ?: "lyrics")
+                            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        lrcExportLauncher.launch("$safeName.lrc")
+                    }
                     LyricsFocusScreen(
                         songColor = songColor,
                         playbackState = playbackState,
                         lyricsDocument = currentLyrics,
                         isLoadingLyrics = isLoadingLyrics,
-                        onCollapse = { isNowPlayingExpanded = false },
+                        userSettings = userSettings,
+                        positionMsFlow = viewModel.playbackPositionMs,
+                        onCollapse = {
+                            focusLyricsMode = false
+                            isNowPlayingExpanded = false
+                        },
                         onExitLyricsMode = { focusLyricsMode = false },
                         onTogglePlayPause = viewModel::togglePlayPause,
                         onSeekTo = viewModel::seekTo,
                         onImportLrcClick = { lrcPickerLauncher.launch(arrayOf("*/*")) },
                         onFetchOnlineClick = viewModel::fetchOnlineLyricsForCurrentSong,
-                        onOpenTrackContext = { contextMenuSong = it }
+                        onOpenTrackContext = { contextMenuSong = it },
+                        onEditLyricsClick = { showManualLyricsDialog = true },
+                        onAdjustOffsetMs = viewModel::adjustLyricsOffset,
+                        onExportLrcClick = exportLrcTrigger
                     )
                 } else {
+                    val exportLrcTrigger = {
+                        val safeName = (playbackState.currentSong?.title ?: "lyrics")
+                            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        lrcExportLauncher.launch("$safeName.lrc")
+                    }
                     NowPlayingScreen(
                         songColor = songColor,
                         playbackState = playbackState,
                         lyricsDocument = currentLyrics,
                         isLoadingLyrics = isLoadingLyrics,
                         userSettings = userSettings,
+                        positionMsFlow = viewModel.playbackPositionMs,
                         onCollapse = { isNowPlayingExpanded = false },
                         onTogglePlayPause = viewModel::togglePlayPause,
                         onSeekTo = viewModel::seekTo,
@@ -709,13 +838,53 @@ fun NocturneRootApp(
                             isNowPlayingExpanded = false
                             openExternalDrillDown(LibraryDrillDown.ArtistDetail(artistId))
                         },
-                        onToggleLyricsMode = { focusLyricsMode = true }
+                        onToggleLyricsMode = { focusLyricsMode = true },
+                        onToggleAbLoop = viewModel::toggleAbLoopPoint,
+                        onClearAbLoop = viewModel::clearAbLoop,
+                        onExportLrcClick = exportLrcTrigger,
+                        onSaveQueueAsPlaylist = { showSaveQueueAsPlaylistDialog = true }
                     )
                 }
             }
         } // End of ModalNavigationDrawer
 
-        // Custom Splash Screen overlay removed in favor of system splash screen
+        // Overlay SnackbarHost above Scaffold and NowPlayingScreen
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (showMiniPlayerAndBottomNav) 136.dp else 16.dp)
+        ) { data ->
+            Row(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .fillMaxWidth()
+                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                    .background(NocturnePalette.ObsidianSurface.copy(alpha = 0.94f))
+                    .border(
+                        width = 1.dp,
+                        color = NocturnePalette.EmeraldGlow.copy(alpha = 0.35f),
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
+                    )
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_music_note),
+                    contentDescription = null,
+                    tint = NocturnePalette.EmeraldGlow,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = data.visuals.message,
+                    color = NocturnePalette.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+            }
+        }
 
         // Context Menu & Interactive Dialogs
         contextMenuSong?.let { targetSong ->
@@ -752,12 +921,24 @@ fun NocturneRootApp(
             )
         }
 
+        batchAddPlaylistSongs?.let { selectedSongs ->
+            BatchAddToPlaylistDialog(
+                songCount = selectedSongs.size,
+                playlists = playlists,
+                onDismiss = { batchAddPlaylistSongs = null },
+                onSelectPlaylist = { pl -> viewModel.addSongsToPlaylist(pl, selectedSongs) },
+                onCreateNewPlaylist = { name ->
+                    viewModel.createPlaylist(name = name, initialSongIds = selectedSongs.map { it.id })
+                }
+            )
+        }
+
         metadataEditSong?.let { targetSong ->
             MetadataEditorDialog(
                 song = targetSong,
                 onDismiss = { metadataEditSong = null },
-                onSave = { title, artist, album, genre, year ->
-                    viewModel.updateSongMetadata(targetSong.id, title, artist, album, genre, year)
+                onSave = { title, artist, album, genre, year, writeToFile ->
+                    viewModel.updateSongMetadata(targetSong.id, title, artist, album, genre, year, writeToFile)
                 }
             )
         }
@@ -768,6 +949,22 @@ fun NocturneRootApp(
                 confirmLabel = "Create",
                 onDismiss = { showCreatePlaylistDialog = false },
                 onConfirm = { name, desc -> viewModel.createPlaylist(name, desc) }
+            )
+        }
+
+        if (showSaveQueueAsPlaylistDialog) {
+            CreateOrRenamePlaylistDialog(
+                initialName = playbackState.currentSong?.album?.takeIf { it.isNotBlank() }?.let { "$it Mix" } ?: "Saved Queue",
+                titleText = "Save Queue as Playlist",
+                confirmLabel = "Save",
+                onDismiss = { showSaveQueueAsPlaylistDialog = false },
+                onConfirm = { name, desc ->
+                    viewModel.createPlaylist(
+                        name = name,
+                        description = desc,
+                        initialSongIds = playbackState.queue.map { it.id }
+                    )
+                }
             )
         }
 

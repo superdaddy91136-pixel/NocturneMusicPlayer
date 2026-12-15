@@ -91,4 +91,16 @@ class QueueManagerTest {
         manager.setRepeatMode(RepeatModeState.ONE)
         assertEquals(1, manager.resolveNextIndex(fromAutoCompletion = true))
     }
+
+    @Test
+    fun `restoreQueue preserves saved shuffled order and currentIndex without re-shuffling`() {
+        val manager = QueueManager(Random(7))
+        val savedOrder = listOf(sampleSong(5L), sampleSong(2L), sampleSong(9L), sampleSong(1L))
+        manager.restoreQueue(savedOrder, currentIndex = 2, shuffle = true)
+
+        assertTrue(manager.shuffleEnabled)
+        assertEquals(2, manager.currentIndex)
+        assertEquals(9L, manager.currentSong?.id)
+        assertEquals(savedOrder.map { it.id }, manager.currentQueue.map { it.id })
+    }
 }

@@ -29,17 +29,25 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DriveFolderUpload
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
@@ -47,21 +55,27 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.ViewList
+import androidx.compose.material.icons.rounded.Whatshot
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,7 +88,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nocturne.music.designsystem.LocalArtworkAtmosphere
 import com.nocturne.music.designsystem.NocturnePalette
+import com.nocturne.music.designsystem.liquidGlassPanel
 import com.nocturne.music.designsystem.matteSurface
+import com.nocturne.music.library.LibraryRepository
 import com.nocturne.music.model.Album
 import com.nocturne.music.model.AlbumSortOption
 import com.nocturne.music.model.Artist
@@ -82,6 +98,8 @@ import com.nocturne.music.model.ArtistSortOption
 import com.nocturne.music.model.Genre
 import com.nocturne.music.model.MusicFolder
 import com.nocturne.music.model.Playlist
+import com.nocturne.music.model.SmartPlaylist
+import com.nocturne.music.model.SmartPlaylistType
 import com.nocturne.music.model.Song
 import com.nocturne.music.model.SongSortOption
 import com.nocturne.music.model.SortDirection
@@ -112,6 +130,7 @@ sealed interface LibraryDrillDown {
     data class AlbumDetail(val albumId: Long) : LibraryDrillDown
     data class ArtistDetail(val artistId: Long) : LibraryDrillDown
     data class PlaylistDetail(val playlistId: Long) : LibraryDrillDown
+    data class SmartPlaylistDetail(val smartPlaylistId: String) : LibraryDrillDown
     data class GenreDetail(val genreName: String) : LibraryDrillDown
     data class FolderDetail(val folderPath: String) : LibraryDrillDown
 }
@@ -142,6 +161,8 @@ fun LibraryScreen(
     recentlyAdded: List<Song>,
     currentSong: Song?,
     isPlaying: Boolean,
+    isScanning: Boolean = false,
+    isNowPlayingExpanded: Boolean = false,
     userSettings: UserSettings,
     externalDrillDown: LibraryDrillDown?,
     onClearExternalDrillDown: () -> Unit,
@@ -165,7 +186,12 @@ fun LibraryScreen(
     onRescanLibrary: () -> Unit,
     onOpenSettings: () -> Unit,
     onDrillDownActiveChanged: (Boolean) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    smartPlaylists: List<SmartPlaylist> = emptyList(),
+    onPlaySongsNext: (List<Song>) -> Unit = {},
+    onAddSongsToQueue: (List<Song>) -> Unit = {},
+    onBatchAddToPlaylist: (List<Song>) -> Unit = {},
+    onBatchFavorite: (List<Song>) -> Unit = {}
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
     var currentView by remember { mutableStateOf<LibraryView>(LibraryView.Main) }
@@ -173,155 +199,245 @@ fun LibraryScreen(
     val isLandingGridView = userSettings.isLibraryLandingGridView
     var drillDownStack by remember { mutableStateOf<List<LibraryDrillDown>>(emptyList()) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var currentFolderTreePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedSongIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    val isSelectionMode = selectedSongIds.isNotEmpty()
 
-    LaunchedEffect(externalDrillDown) {
-        if (externalDrillDown != null) {
-            if (drillDownStack.lastOrNull() != externalDrillDown) {
-                drillDownStack = listOf(externalDrillDown)
-            }
-        } else if (drillDownStack.isNotEmpty() && drillDownStack.all { it == externalDrillDown }) {
-            drillDownStack = emptyList()
+    val toggleSongSelected = { songId: Long ->
+        selectedSongIds = if (songId in selectedSongIds) {
+            selectedSongIds - songId
+        } else {
+            selectedSongIds + songId
         }
     }
 
+    val folderTreeSnapshot = remember(folders, currentFolderTreePath) {
+        LibraryRepository.buildFolderTreeSnapshot(folders, currentFolderTreePath)
+    }
+
+    LaunchedEffect(externalDrillDown) {
+        if (externalDrillDown != null && drillDownStack.lastOrNull() != externalDrillDown) {
+            drillDownStack = listOf(externalDrillDown)
+        }
+    }
+
+    val activeDrillDown = drillDownStack.lastOrNull() ?: externalDrillDown
+    LaunchedEffect(currentView, activeDrillDown) {
+        selectedSongIds = emptySet()
+    }
+
     val handleBack = {
-        if (drillDownStack.isNotEmpty()) {
-            val updated = drillDownStack.dropLast(1)
-            drillDownStack = updated
-            if (updated.isEmpty() && externalDrillDown != null) {
-                onClearExternalDrillDown()
+        when {
+            isSelectionMode -> selectedSongIds = emptySet()
+            drillDownStack.isNotEmpty() -> {
+                val updated = drillDownStack.dropLast(1)
+                drillDownStack = updated
+                if (updated.isEmpty() && externalDrillDown != null) {
+                    onClearExternalDrillDown()
+                }
             }
-        } else if (externalDrillDown != null) {
-            onClearExternalDrillDown()
-        } else if (currentView != LibraryView.Main) {
-            currentView = LibraryView.Main
+            externalDrillDown != null -> onClearExternalDrillDown()
+            currentView == LibraryView.Folders && folderTreeSnapshot.parentPath != null -> {
+                currentFolderTreePath = folderTreeSnapshot.parentPath
+            }
+            currentView != LibraryView.Main -> {
+                currentFolderTreePath = null
+                currentView = LibraryView.Main
+            }
         }
     }
 
     androidx.activity.compose.BackHandler(
-        enabled = drillDownStack.isNotEmpty() || externalDrillDown != null || currentView != LibraryView.Main
+        enabled = !isNowPlayingExpanded && (isSelectionMode || drillDownStack.isNotEmpty() || externalDrillDown != null || currentView != LibraryView.Main)
     ) {
         handleBack()
     }
 
-    val activeDrillDown = drillDownStack.lastOrNull() ?: externalDrillDown
+    val resolvedDrillDownVisible = when (activeDrillDown) {
+        is LibraryDrillDown.AlbumDetail -> albums.any { it.id == activeDrillDown.albumId }
+        is LibraryDrillDown.ArtistDetail -> artists.any { it.id == activeDrillDown.artistId }
+        is LibraryDrillDown.PlaylistDetail -> playlists.any { it.id == activeDrillDown.playlistId }
+        is LibraryDrillDown.SmartPlaylistDetail -> smartPlaylists.any { it.id == activeDrillDown.smartPlaylistId }
+        is LibraryDrillDown.GenreDetail -> genres.any { it.name == activeDrillDown.genreName }
+        is LibraryDrillDown.FolderDetail -> folders.any { it.path == activeDrillDown.folderPath }
+        null -> false
+    }
 
-    LaunchedEffect(activeDrillDown != null) {
-        onDrillDownActiveChanged(activeDrillDown != null)
+    LaunchedEffect(resolvedDrillDownVisible) {
+        onDrillDownActiveChanged(resolvedDrillDownVisible)
+    }
+
+    val visibleSelectionScopeSongs: List<Song> = when (activeDrillDown) {
+        is LibraryDrillDown.AlbumDetail -> albums.find { it.id == activeDrillDown.albumId }?.songs.orEmpty()
+        is LibraryDrillDown.ArtistDetail -> artists.find { it.id == activeDrillDown.artistId }?.songs.orEmpty()
+        is LibraryDrillDown.PlaylistDetail -> playlists.find { it.id == activeDrillDown.playlistId }?.songs.orEmpty()
+        is LibraryDrillDown.SmartPlaylistDetail -> smartPlaylists.find { it.id == activeDrillDown.smartPlaylistId }?.songs.orEmpty()
+        is LibraryDrillDown.GenreDetail -> genres.find { it.name == activeDrillDown.genreName }?.songs.orEmpty()
+        is LibraryDrillDown.FolderDetail -> folders.find { it.path == activeDrillDown.folderPath }?.songs.orEmpty()
+        null -> when (currentView) {
+            LibraryView.LikedSongs -> favoriteSongs
+            LibraryView.AllSongs -> songs
+            LibraryView.Folders -> folderTreeSnapshot.directSongs
+            else -> songs
+        }
     }
 
     val closeDrillDown = handleBack
 
-    if (activeDrillDown != null) {
-        when (activeDrillDown) {
-            is LibraryDrillDown.AlbumDetail -> {
-                val album = albums.find { it.id == activeDrillDown.albumId }
-                if (album != null) {
-                    AlbumDetailView(
-                        album = album,
-                        currentSong = currentSong,
-                        isPlaying = isPlaying,
-                        onBack = closeDrillDown,
-                        onPlayAlbum = { shuffle -> onPlaySongs(album.songs, 0, shuffle) },
-                        onPlaySongAt = { idx -> onPlaySongs(album.songs, idx, false) },
-                        onToggleAlbumFavorite = { onToggleAlbumFavorite(album) },
-                        onToggleAlbumPinned = { onToggleAlbumPinned(album) },
-                        onToggleSongFavorite = onToggleSongFavorite,
-                        onOpenTrackContext = onOpenTrackContext
-                    )
-                    return
+    Box(modifier = modifier.fillMaxSize()) {
+        if (activeDrillDown != null) {
+            when (activeDrillDown) {
+                is LibraryDrillDown.AlbumDetail -> {
+                    val album = albums.find { it.id == activeDrillDown.albumId }
+                    if (album != null) {
+                        AlbumDetailView(
+                            album = album,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            isSelectionMode = isSelectionMode,
+                            selectedSongIds = selectedSongIds,
+                            onToggleSongSelection = toggleSongSelected,
+                            onBack = closeDrillDown,
+                            onPlayAlbum = { shuffle ->
+                                if (album.songs.isNotEmpty()) onPlaySongs(album.songs, 0, shuffle)
+                            },
+                            onPlaySongAt = { idx -> onPlaySongs(album.songs, idx, false) },
+                            onToggleAlbumFavorite = { onToggleAlbumFavorite(album) },
+                            onToggleAlbumPinned = { onToggleAlbumPinned(album) },
+                            onToggleSongFavorite = onToggleSongFavorite,
+                            onOpenTrackContext = onOpenTrackContext
+                        )
+                    }
+                }
+
+                is LibraryDrillDown.ArtistDetail -> {
+                    val artist = artists.find { it.id == activeDrillDown.artistId }
+                    if (artist != null) {
+                        ArtistDetailView(
+                            artist = artist,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            isSelectionMode = isSelectionMode,
+                            selectedSongIds = selectedSongIds,
+                            onToggleSongSelection = toggleSongSelected,
+                            onBack = closeDrillDown,
+                            onPlayArtist = { shuffle ->
+                                if (artist.songs.isNotEmpty()) onPlaySongs(artist.songs, 0, shuffle)
+                            },
+                            onOpenAlbum = { albumId -> drillDownStack = drillDownStack + LibraryDrillDown.AlbumDetail(albumId) },
+                            onPlaySongAt = { idx -> onPlaySongs(artist.songs, idx, false) },
+                            onToggleArtistFavorite = { onToggleArtistFavorite(artist) },
+                            onToggleSongFavorite = onToggleSongFavorite,
+                            onOpenTrackContext = onOpenTrackContext
+                        )
+                    }
+                }
+
+                is LibraryDrillDown.PlaylistDetail -> {
+                    val playlist = playlists.find { it.id == activeDrillDown.playlistId }
+                    if (playlist != null) {
+                        PlaylistDetailView(
+                            playlist = playlist,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            isSelectionMode = isSelectionMode,
+                            selectedSongIds = selectedSongIds,
+                            onToggleSongSelection = toggleSongSelected,
+                            onBack = closeDrillDown,
+                            onPlayPlaylist = { shuffle ->
+                                if (playlist.songs.isNotEmpty()) onPlaySongs(playlist.songs, 0, shuffle)
+                            },
+                            onPlaySongAt = { idx -> onPlaySongs(playlist.songs, idx, false) },
+                            onRenamePlaylist = { onRenamePlaylistClick(playlist) },
+                            onDeletePlaylist = {
+                                onDeletePlaylistClick(playlist)
+                                closeDrillDown()
+                            },
+                            onRemoveSong = { songId -> onRemoveSongFromPlaylist(playlist.id, songId) },
+                            onToggleSongFavorite = onToggleSongFavorite,
+                            onOpenTrackContext = onOpenTrackContext
+                        )
+                    }
+                }
+
+                is LibraryDrillDown.SmartPlaylistDetail -> {
+                    val smart = smartPlaylists.find { it.id == activeDrillDown.smartPlaylistId }
+                    if (smart != null) {
+                        CollectionTrackListDetailView(
+                            title = smart.title,
+                            subtitle = "${smart.subtitle} • ${smart.songCount} tracks",
+                            artworkUri = smart.artworkUri,
+                            songs = smart.songs,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            isSelectionMode = isSelectionMode,
+                            selectedSongIds = selectedSongIds,
+                            onToggleSongSelection = toggleSongSelected,
+                            onBack = closeDrillDown,
+                            onPlayAll = { shuffle ->
+                                if (smart.songs.isNotEmpty()) onPlaySongs(smart.songs, 0, shuffle)
+                            },
+                            onPlaySongAt = { idx -> onPlaySongs(smart.songs, idx, false) },
+                            onToggleSongFavorite = onToggleSongFavorite,
+                            onOpenTrackContext = onOpenTrackContext
+                        )
+                    }
+                }
+
+                is LibraryDrillDown.GenreDetail -> {
+                    val genre = genres.find { it.name == activeDrillDown.genreName }
+                    if (genre != null) {
+                        CollectionTrackListDetailView(
+                            title = genre.name,
+                            subtitle = "${genre.songCount} tracks • ${TimeFormatUtils.formatHumanReadableDuration(genre.totalDurationMs)}",
+                            artworkUri = genre.artworkUri,
+                            songs = genre.songs,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            isSelectionMode = isSelectionMode,
+                            selectedSongIds = selectedSongIds,
+                            onToggleSongSelection = toggleSongSelected,
+                            onBack = closeDrillDown,
+                            onPlayAll = { shuffle ->
+                                if (genre.songs.isNotEmpty()) onPlaySongs(genre.songs, 0, shuffle)
+                            },
+                            onPlaySongAt = { idx -> onPlaySongs(genre.songs, idx, false) },
+                            onToggleSongFavorite = onToggleSongFavorite,
+                            onOpenTrackContext = onOpenTrackContext
+                        )
+                    }
+                }
+
+                is LibraryDrillDown.FolderDetail -> {
+                    val folder = folders.find { it.path == activeDrillDown.folderPath }
+                    if (folder != null) {
+                        CollectionTrackListDetailView(
+                            title = folder.name,
+                            subtitle = folder.path,
+                            artworkUri = folder.songs.firstNotNullOfOrNull { it.albumArtUri },
+                            songs = folder.songs,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            isSelectionMode = isSelectionMode,
+                            selectedSongIds = selectedSongIds,
+                            onToggleSongSelection = toggleSongSelected,
+                            onBack = closeDrillDown,
+                            onPlayAll = { shuffle ->
+                                if (folder.songs.isNotEmpty()) onPlaySongs(folder.songs, 0, shuffle)
+                            },
+                            onPlaySongAt = { idx -> onPlaySongs(folder.songs, idx, false) },
+                            onToggleSongFavorite = onToggleSongFavorite,
+                            onOpenTrackContext = onOpenTrackContext
+                        )
+                    }
                 }
             }
-
-            is LibraryDrillDown.ArtistDetail -> {
-                val artist = artists.find { it.id == activeDrillDown.artistId }
-                if (artist != null) {
-                    ArtistDetailView(
-                        artist = artist,
-                        currentSong = currentSong,
-                        isPlaying = isPlaying,
-                        onBack = closeDrillDown,
-                        onPlayArtist = { shuffle -> onPlaySongs(artist.songs, 0, shuffle) },
-                        onOpenAlbum = { albumId -> drillDownStack = drillDownStack + LibraryDrillDown.AlbumDetail(albumId) },
-                        onPlaySongAt = { idx -> onPlaySongs(artist.songs, idx, false) },
-                        onToggleArtistFavorite = { onToggleArtistFavorite(artist) },
-                        onToggleSongFavorite = onToggleSongFavorite,
-                        onOpenTrackContext = onOpenTrackContext
-                    )
-                    return
-                }
-            }
-
-            is LibraryDrillDown.PlaylistDetail -> {
-                val playlist = playlists.find { it.id == activeDrillDown.playlistId }
-                if (playlist != null) {
-                    PlaylistDetailView(
-                        playlist = playlist,
-                        currentSong = currentSong,
-                        isPlaying = isPlaying,
-                        onBack = closeDrillDown,
-                        onPlayPlaylist = { shuffle -> onPlaySongs(playlist.songs, 0, shuffle) },
-                        onPlaySongAt = { idx -> onPlaySongs(playlist.songs, idx, false) },
-                        onRenamePlaylist = { onRenamePlaylistClick(playlist) },
-                        onDeletePlaylist = {
-                            onDeletePlaylistClick(playlist)
-                            closeDrillDown()
-                        },
-                        onRemoveSong = { songId -> onRemoveSongFromPlaylist(playlist.id, songId) },
-                        onToggleSongFavorite = onToggleSongFavorite,
-                        onOpenTrackContext = onOpenTrackContext
-                    )
-                    return
-                }
-            }
-
-            is LibraryDrillDown.GenreDetail -> {
-                val genre = genres.find { it.name == activeDrillDown.genreName }
-                if (genre != null) {
-                    CollectionTrackListDetailView(
-                        title = genre.name,
-                        subtitle = "${genre.songCount} tracks • ${TimeFormatUtils.formatHumanReadableDuration(genre.totalDurationMs)}",
-                        artworkUri = genre.artworkUri,
-                        songs = genre.songs,
-                        currentSong = currentSong,
-                        isPlaying = isPlaying,
-                        onBack = closeDrillDown,
-                        onPlayAll = { shuffle -> onPlaySongs(genre.songs, 0, shuffle) },
-                        onPlaySongAt = { idx -> onPlaySongs(genre.songs, idx, false) },
-                        onToggleSongFavorite = onToggleSongFavorite,
-                        onOpenTrackContext = onOpenTrackContext
-                    )
-                    return
-                }
-            }
-
-            is LibraryDrillDown.FolderDetail -> {
-                val folder = folders.find { it.path == activeDrillDown.folderPath }
-                if (folder != null) {
-                    CollectionTrackListDetailView(
-                        title = folder.name,
-                        subtitle = folder.path,
-                        artworkUri = folder.songs.firstNotNullOfOrNull { it.albumArtUri },
-                        songs = folder.songs,
-                        currentSong = currentSong,
-                        isPlaying = isPlaying,
-                        onBack = closeDrillDown,
-                        onPlayAll = { shuffle -> onPlaySongs(folder.songs, 0, shuffle) },
-                        onPlaySongAt = { idx -> onPlaySongs(folder.songs, idx, false) },
-                        onToggleSongFavorite = onToggleSongFavorite,
-                        onOpenTrackContext = onOpenTrackContext
-                    )
-                    return
-                }
-            }
-        }
-    }
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-    ) {
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+            ) {
         // Top Header & Actions
         Row(
             modifier = Modifier
@@ -371,6 +487,28 @@ fun LibraryScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (currentView == LibraryView.AllSongs || currentView == LibraryView.LikedSongs) {
+                    IconButton(
+                        onClick = {
+                            if (isSelectionMode) {
+                                selectedSongIds = emptySet()
+                            } else {
+                                val firstId = visibleSelectionScopeSongs.firstOrNull()?.id
+                                if (firstId != null) selectedSongIds = setOf(firstId)
+                            }
+                        },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .matteSurface(CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Checklist,
+                            contentDescription = "Select Tracks",
+                            tint = if (isSelectionMode) atmosphere.primaryAccent else NocturnePalette.TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
                 if (currentView == LibraryView.AllAlbums || currentView == LibraryView.AllArtists) {
                     IconButton(
                         onClick = { onToggleGridList(!isGridView) },
@@ -387,7 +525,12 @@ fun LibraryScreen(
                     }
                 }
 
-                if (currentView != LibraryView.Main) {
+                val sortableView = currentView in setOf(
+                    LibraryView.AllSongs,
+                    LibraryView.AllAlbums,
+                    LibraryView.AllArtists
+                )
+                if (sortableView) {
                     Box {
                         IconButton(
                             onClick = { showSortMenu = true },
@@ -412,7 +555,7 @@ fun LibraryScreen(
                             onSetArtistSort = onSetArtistSort
                         )
                     }
-                } else {
+                } else if (currentView == LibraryView.Main) {
                     IconButton(
                         onClick = { onToggleLandingGridList(!isLandingGridView) },
                         modifier = Modifier
@@ -428,17 +571,26 @@ fun LibraryScreen(
                     }
 
                     IconButton(
+                        enabled = !isScanning,
                         onClick = onRescanLibrary,
                         modifier = Modifier
                             .size(40.dp)
                             .matteSurface(CircleShape)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Rescan",
-                            tint = NocturnePalette.TextSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (isScanning) {
+                            CircularProgressIndicator(
+                                color = atmosphere.primaryAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Rescan",
+                                tint = NocturnePalette.TextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
 
                     IconButton(
@@ -508,15 +660,6 @@ fun LibraryScreen(
                         gradientColors = listOf(Color(0xFF6947A8), Color(0xFFB18BD5)),
                         accentColor = Color(0xFF6947A8),
                         onClick = { currentView = LibraryView.AllPlaylists }
-                    ),
-                    LibraryCategory(
-                        title = "Saved Playlists",
-                        icon = Icons.Rounded.QueueMusic,
-                        countText = "${playlists.size} saved",
-                        count = playlists.size,
-                        gradientColors = listOf(Color(0xFF167E82), Color(0xFF70C7BD)),
-                        accentColor = Color(0xFF167E82),
-                        onClick = { currentView = LibraryView.SavedPlaylists }
                     )
                 )
 
@@ -651,7 +794,13 @@ fun LibraryScreen(
                             song = song,
                             isCurrentSong = currentSong?.id == song.id,
                             isPlaying = isPlaying,
-                            onClick = { onPlaySongs(favoriteSongs, idx, false) },
+                            isSelectionMode = isSelectionMode,
+                            isSelected = song.id in selectedSongIds,
+                            onClick = {
+                                if (isSelectionMode) toggleSongSelected(song.id)
+                                else onPlaySongs(favoriteSongs, idx, false)
+                            },
+                            onLongClick = { toggleSongSelected(song.id) },
                             onFavoriteClick = { onToggleSongFavorite(song) },
                             onMoreClick = { onOpenTrackContext(song) }
                         )
@@ -693,7 +842,13 @@ fun LibraryScreen(
                             song = song,
                             isCurrentSong = currentSong?.id == song.id,
                             isPlaying = isPlaying,
-                            onClick = { onPlaySongs(songs, index, false) },
+                            isSelectionMode = isSelectionMode,
+                            isSelected = song.id in selectedSongIds,
+                            onClick = {
+                                if (isSelectionMode) toggleSongSelected(song.id)
+                                else onPlaySongs(songs, index, false)
+                            },
+                            onLongClick = { toggleSongSelected(song.id) },
                             onFavoriteClick = { onToggleSongFavorite(song) },
                             onMoreClick = { onOpenTrackContext(song) }
                         )
@@ -811,31 +966,56 @@ fun LibraryScreen(
 
             LibraryView.AllPlaylists, LibraryView.SavedPlaylists -> {
                 LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(bottom = 150.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    item {
-                        ActionChipButton(
-                            label = "Create New Playlist",
-                            icon = Icons.Rounded.Add,
-                            primary = true,
-                            onClick = onCreatePlaylistClick,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    items(playlists, key = { "lib_pl_${it.id}" }) { playlist ->
-                        PlaylistCard(
-                            playlist = playlist,
-                            onClick = { drillDownStack = drillDownStack + LibraryDrillDown.PlaylistDetail(playlist.id) },
-                            onPlayClick = {
-                                if (playlist.songs.isNotEmpty()) {
-                                    onPlaySongs(playlist.songs, 0, false)
+                    if (smartPlaylists.isNotEmpty()) {
+                        item {
+                            SectionHeader(title = "Smart Playlists")
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(smartPlaylists, key = { it.id }) { smart ->
+                                    SmartPlaylistCard(
+                                        smartPlaylist = smart,
+                                        onClick = {
+                                            drillDownStack = drillDownStack + LibraryDrillDown.SmartPlaylistDetail(smart.id)
+                                        },
+                                        onPlayClick = {
+                                            if (smart.songs.isNotEmpty()) onPlaySongs(smart.songs, 0, false)
+                                        }
+                                    )
                                 }
                             }
-                        )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
                     }
-                    item { Spacer(modifier = Modifier.height(150.dp)) }
+                    item {
+                        Box(modifier = Modifier.padding(horizontal = 20.dp)) {
+                            ActionChipButton(
+                                label = "Create New Playlist",
+                                icon = Icons.Rounded.Add,
+                                primary = true,
+                                onClick = onCreatePlaylistClick,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    items(playlists, key = { "lib_pl_${it.id}" }) { playlist ->
+                        Box(modifier = Modifier.padding(horizontal = 20.dp)) {
+                            PlaylistCard(
+                                playlist = playlist,
+                                onClick = { drillDownStack = drillDownStack + LibraryDrillDown.PlaylistDetail(playlist.id) },
+                                onPlayClick = {
+                                    if (playlist.songs.isNotEmpty()) {
+                                        onPlaySongs(playlist.songs, 0, false)
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -874,7 +1054,9 @@ fun LibraryScreen(
                                     color = NocturnePalette.TextSecondary
                                 )
                             }
-                            IconButton(onClick = { onPlaySongs(genre.songs, 0, false) }) {
+                            IconButton(onClick = {
+                                if (genre.songs.isNotEmpty()) onPlaySongs(genre.songs, 0, false)
+                            }) {
                                 Icon(
                                     imageVector = Icons.Rounded.PlayArrow,
                                     contentDescription = "Play Genre",
@@ -932,73 +1114,388 @@ fun LibraryScreen(
 
             LibraryView.Folders -> {
                 LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 150.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(folders, key = { "folder_${it.path}" }) { folder ->
+                    if (folderTreeSnapshot.breadcrumbs.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 20.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                folderTreeSnapshot.breadcrumbs.forEachIndexed { idx, (crumbPath, label) ->
+                                    val isCurrentCrumb = idx == folderTreeSnapshot.breadcrumbs.lastIndex
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(
+                                                if (isCurrentCrumb) atmosphere.primaryAccent.copy(alpha = 0.20f)
+                                                else NocturnePalette.CharcoalElevated
+                                            )
+                                            .clickable(enabled = !isCurrentCrumb) {
+                                                currentFolderTreePath = crumbPath
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isCurrentCrumb) atmosphere.primaryAccent else NocturnePalette.TextSecondary
+                                        )
+                                    }
+                                    if (!isCurrentCrumb) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ChevronRight,
+                                            contentDescription = null,
+                                            tint = NocturnePalette.TextMuted,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (folderTreeSnapshot.recursiveSongs.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                ActionChipButton(
+                                    label = "Play Folder (${folderTreeSnapshot.recursiveSongs.size})",
+                                    icon = Icons.Rounded.PlayArrow,
+                                    primary = true,
+                                    onClick = { onPlaySongs(folderTreeSnapshot.recursiveSongs, 0, false) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ActionChipButton(
+                                    label = "Shuffle",
+                                    icon = Icons.Rounded.Shuffle,
+                                    primary = false,
+                                    onClick = { onPlaySongs(folderTreeSnapshot.recursiveSongs, 0, true) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    if (folderTreeSnapshot.parentPath != null) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .matteSurface(RoundedCornerShape(14.dp))
+                                    .clickable { currentFolderTreePath = folderTreeSnapshot.parentPath }
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DriveFolderUpload,
+                                    contentDescription = "Up one folder",
+                                    tint = NocturnePalette.TextSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = ".. (Parent Folder)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = NocturnePalette.TextSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    items(folderTreeSnapshot.subfolders, key = { "tree_dir_${it.path}" }) { node ->
+                        val exactLeafFolder = folders.find { it.path == node.path }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .padding(horizontal = 20.dp)
                                 .matteSurface(RoundedCornerShape(16.dp))
-                                .clickable(enabled = !folder.isExcluded) {
-                                    drillDownStack = drillDownStack + LibraryDrillDown.FolderDetail(folder.path)
+                                .clickable(enabled = !node.isExcluded) {
+                                    currentFolderTreePath = node.path
                                 }
                                 .padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = if (folder.isExcluded) Icons.Rounded.FolderOff else Icons.Rounded.Folder,
-                                contentDescription = folder.name,
-                                tint = if (folder.isExcluded) NocturnePalette.CrimsonRose else atmosphere.primaryAccent,
+                                imageVector = if (node.isExcluded) Icons.Rounded.FolderOff else Icons.Rounded.Folder,
+                                contentDescription = node.name,
+                                tint = if (node.isExcluded) NocturnePalette.CrimsonRose else atmosphere.primaryAccent,
                                 modifier = Modifier.size(28.dp)
                             )
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = folder.name,
+                                    text = node.name,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = NocturnePalette.TextPrimary
                                 )
                                 Text(
-                                    text = folder.path,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = NocturnePalette.TextMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (folder.isExcluded) {
+                                    text = if (node.isExcluded) {
                                         "Excluded from library scan"
                                     } else {
-                                        "${folder.songCount} tracks • ${TimeFormatUtils.formatHumanReadableDuration(folder.totalDurationMs)}"
+                                        buildString {
+                                            if (node.subfolderCount > 0) append("${node.subfolderCount} folders • ")
+                                            append("${node.songCount} tracks")
+                                            if (node.totalDurationMs > 0L) {
+                                                append(" • ${TimeFormatUtils.formatHumanReadableDuration(node.totalDurationMs)}")
+                                            }
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (folder.isExcluded) NocturnePalette.CrimsonRose else NocturnePalette.TextSecondary
+                                    color = if (node.isExcluded) NocturnePalette.CrimsonRose else NocturnePalette.TextSecondary
                                 )
                             }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(NocturnePalette.CharcoalElevated)
-                                    .clickable {
-                                        if (folder.isExcluded) onIncludeFolder(folder.path)
-                                        else onExcludeFolder(folder.path)
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = if (folder.isExcluded) "Restore" else "Exclude",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (folder.isExcluded) atmosphere.primaryAccent else NocturnePalette.TextSecondary
-                                )
+                            if (exactLeafFolder != null || node.isExcluded) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(NocturnePalette.CharcoalElevated)
+                                        .clickable {
+                                            if (node.isExcluded) onIncludeFolder(node.path)
+                                            else onExcludeFolder(node.path)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = if (node.isExcluded) "Restore" else "Exclude",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (node.isExcluded) atmosphere.primaryAccent else NocturnePalette.TextSecondary
+                                    )
+                                }
                             }
                         }
                     }
-                    item { Spacer(modifier = Modifier.height(150.dp)) }
+
+                    if (folderTreeSnapshot.directSongs.isNotEmpty()) {
+                        item {
+                            SectionHeader(title = "Tracks (${folderTreeSnapshot.directSongs.size})")
+                        }
+                        itemsIndexed(folderTreeSnapshot.directSongs, key = { _, s -> "dir_song_${s.id}" }) { idx, song ->
+                            SongRowItem(
+                                song = song,
+                                isCurrentSong = currentSong?.id == song.id,
+                                isPlaying = isPlaying,
+                                isSelectionMode = isSelectionMode,
+                                isSelected = song.id in selectedSongIds,
+                                onClick = {
+                                    if (isSelectionMode) toggleSongSelected(song.id)
+                                    else onPlaySongs(folderTreeSnapshot.directSongs, idx, false)
+                                },
+                                onLongClick = { toggleSongSelected(song.id) },
+                                onFavoriteClick = { onToggleSongFavorite(song) },
+                                onMoreClick = { onOpenTrackContext(song) }
+                            )
+                        }
+                    }
                 }
             }
         }
+            }
+        }
+
+        if (isSelectionMode) {
+            val selectedSongs = remember(selectedSongIds, visibleSelectionScopeSongs, songs) {
+                val scopeById = visibleSelectionScopeSongs.associateBy { it.id }
+                val fallbackById = songs.associateBy { it.id }
+                selectedSongIds.mapNotNull { id -> scopeById[id] ?: fallbackById[id] }
+            }
+            BatchSelectionActionBar(
+                selectedCount = selectedSongs.size,
+                allSelected = visibleSelectionScopeSongs.isNotEmpty() && visibleSelectionScopeSongs.all { it.id in selectedSongIds },
+                onToggleSelectAll = {
+                    selectedSongIds = if (visibleSelectionScopeSongs.all { it.id in selectedSongIds }) {
+                        emptySet()
+                    } else {
+                        visibleSelectionScopeSongs.mapTo(HashSet()) { it.id }
+                    }
+                },
+                onClear = { selectedSongIds = emptySet() },
+                onPlay = {
+                    if (selectedSongs.isNotEmpty()) {
+                        onPlaySongs(selectedSongs, 0, false)
+                        selectedSongIds = emptySet()
+                    }
+                },
+                onQueueNext = {
+                    if (selectedSongs.isNotEmpty()) {
+                        onPlaySongsNext(selectedSongs)
+                        selectedSongIds = emptySet()
+                    }
+                },
+                onAddToQueue = {
+                    if (selectedSongs.isNotEmpty()) {
+                        onAddSongsToQueue(selectedSongs)
+                        selectedSongIds = emptySet()
+                    }
+                },
+                onAddToPlaylist = {
+                    if (selectedSongs.isNotEmpty()) {
+                        onBatchAddToPlaylist(selectedSongs)
+                        selectedSongIds = emptySet()
+                    }
+                },
+                onFavoriteAll = {
+                    if (selectedSongs.isNotEmpty()) {
+                        onBatchFavorite(selectedSongs)
+                        selectedSongIds = emptySet()
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = if (activeDrillDown != null) 22.dp else 138.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SmartPlaylistCard(
+    smartPlaylist: SmartPlaylist,
+    onClick: () -> Unit,
+    onPlayClick: () -> Unit
+) {
+    val (colors, icon) = when (smartPlaylist.type) {
+        SmartPlaylistType.MOST_PLAYED -> listOf(Color(0xFFB85432), Color(0xFFE8A468)) to Icons.Rounded.Whatshot
+        SmartPlaylistType.HIRES_LOSSLESS -> listOf(Color(0xFF1A6E62), Color(0xFF56C9AE)) to Icons.Rounded.HighQuality
+        SmartPlaylistType.FORGOTTEN_FAVORITES -> listOf(Color(0xFF7B3E88), Color(0xFFD58BE0)) to Icons.Rounded.AutoAwesome
+        SmartPlaylistType.RECENTLY_ADDED -> listOf(Color(0xFF285C9B), Color(0xFF6DA6E3)) to Icons.Rounded.History
+    }
+    Column(
+        modifier = Modifier
+            .width(172.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Brush.linearGradient(colors))
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.22f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+            IconButton(
+                onClick = onPlayClick,
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.28f))
+            ) {
+                Icon(Icons.Rounded.PlayArrow, contentDescription = "Play ${smartPlaylist.title}", tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+        }
+        Column {
+            Text(
+                text = smartPlaylist.title,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${smartPlaylist.songCount} tracks",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.85f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BatchSelectionActionBar(
+    selectedCount: Int,
+    allSelected: Boolean,
+    onToggleSelectAll: () -> Unit,
+    onClear: () -> Unit,
+    onPlay: () -> Unit,
+    onQueueNext: () -> Unit,
+    onAddToQueue: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onFavoriteAll: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .liquidGlassPanel(
+                shape = RoundedCornerShape(20.dp),
+                tintColor = NocturnePalette.EmeraldGlow,
+                fillAlpha = 0.22f,
+                borderAlpha = 0.45f
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "$selectedCount selected",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = Color.White
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (allSelected) "Deselect All" else "Select All",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = NocturnePalette.EmeraldGlow,
+                    modifier = Modifier.clickable(onClick = onToggleSelectAll)
+                )
+                IconButton(onClick = onClear, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Clear Selection", tint = NocturnePalette.TextSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            BatchActionItem(icon = Icons.Rounded.PlayArrow, label = "Play", onClick = onPlay)
+            BatchActionItem(icon = Icons.Rounded.QueuePlayNext, label = "Next", onClick = onQueueNext)
+            BatchActionItem(icon = Icons.Rounded.QueueMusic, label = "Queue", onClick = onAddToQueue)
+            BatchActionItem(icon = Icons.AutoMirrored.Rounded.PlaylistAdd, label = "Playlist", onClick = onAddToPlaylist)
+            BatchActionItem(icon = Icons.Rounded.Favorite, label = "Favorite", onClick = onFavoriteAll)
+        }
+    }
+}
+
+@Composable
+private fun BatchActionItem(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(20.dp))
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = NocturnePalette.TextSecondary)
     }
 }
 
@@ -1222,6 +1719,9 @@ private fun AlbumDetailView(
     album: Album,
     currentSong: Song?,
     isPlaying: Boolean,
+    isSelectionMode: Boolean,
+    selectedSongIds: Set<Long>,
+    onToggleSongSelection: (Long) -> Unit,
     onBack: () -> Unit,
     onPlayAlbum: (Boolean) -> Unit,
     onPlaySongAt: (Int) -> Unit,
@@ -1349,7 +1849,13 @@ private fun AlbumDetailView(
                 isCurrentSong = currentSong?.id == song.id,
                 isPlaying = isPlaying,
                 trackIndexNumber = song.trackNumber.takeIf { it > 0 } ?: (idx + 1),
-                onClick = { onPlaySongAt(idx) },
+                isSelectionMode = isSelectionMode,
+                isSelected = song.id in selectedSongIds,
+                onClick = {
+                    if (isSelectionMode) onToggleSongSelection(song.id)
+                    else onPlaySongAt(idx)
+                },
+                onLongClick = { onToggleSongSelection(song.id) },
                 onFavoriteClick = { onToggleSongFavorite(song) },
                 onMoreClick = { onOpenTrackContext(song) }
             )
@@ -1362,6 +1868,9 @@ private fun ArtistDetailView(
     artist: Artist,
     currentSong: Song?,
     isPlaying: Boolean,
+    isSelectionMode: Boolean,
+    selectedSongIds: Set<Long>,
+    onToggleSongSelection: (Long) -> Unit,
     onBack: () -> Unit,
     onPlayArtist: (Boolean) -> Unit,
     onOpenAlbum: (Long) -> Unit,
@@ -1480,7 +1989,13 @@ private fun ArtistDetailView(
                 song = song,
                 isCurrentSong = currentSong?.id == song.id,
                 isPlaying = isPlaying,
-                onClick = { onPlaySongAt(idx) },
+                isSelectionMode = isSelectionMode,
+                isSelected = song.id in selectedSongIds,
+                onClick = {
+                    if (isSelectionMode) onToggleSongSelection(song.id)
+                    else onPlaySongAt(idx)
+                },
+                onLongClick = { onToggleSongSelection(song.id) },
                 onFavoriteClick = { onToggleSongFavorite(song) },
                 onMoreClick = { onOpenTrackContext(song) }
             )
@@ -1493,6 +2008,9 @@ private fun PlaylistDetailView(
     playlist: Playlist,
     currentSong: Song?,
     isPlaying: Boolean,
+    isSelectionMode: Boolean,
+    selectedSongIds: Set<Long>,
+    onToggleSongSelection: (Long) -> Unit,
     onBack: () -> Unit,
     onPlayPlaylist: (Boolean) -> Unit,
     onPlaySongAt: (Int) -> Unit,
@@ -1502,6 +2020,37 @@ private fun PlaylistDetailView(
     onToggleSongFavorite: (Song) -> Unit,
     onOpenTrackContext: (Song) -> Unit
 ) {
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = NocturnePalette.CharcoalSurface,
+            title = { Text("Delete Playlist?", color = NocturnePalette.TextPrimary) },
+            text = {
+                Text(
+                    "Remove \"${playlist.name}\" from your offline library? Your audio files won't be deleted.",
+                    color = NocturnePalette.TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDeletePlaylist()
+                    }
+                ) {
+                    Text("Delete", color = NocturnePalette.CrimsonRose)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Cancel", color = NocturnePalette.TextSecondary)
+                }
+            }
+        )
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1531,7 +2080,7 @@ private fun PlaylistDetailView(
                             tint = NocturnePalette.TextSecondary
                         )
                     }
-                    IconButton(onClick = onDeletePlaylist) {
+                    IconButton(onClick = { showDeleteConfirm = true }) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
                             contentDescription = "Delete Playlist",
@@ -1604,21 +2153,29 @@ private fun PlaylistDetailView(
                         song = song,
                         isCurrentSong = currentSong?.id == song.id,
                         isPlaying = isPlaying,
-                        onClick = { onPlaySongAt(idx) },
+                        isSelectionMode = isSelectionMode,
+                        isSelected = song.id in selectedSongIds,
+                        onClick = {
+                            if (isSelectionMode) onToggleSongSelection(song.id)
+                            else onPlaySongAt(idx)
+                        },
+                        onLongClick = { onToggleSongSelection(song.id) },
                         onFavoriteClick = { onToggleSongFavorite(song) },
                         onMoreClick = { onOpenTrackContext(song) }
                     )
                 }
-                IconButton(
-                    onClick = { onRemoveSong(song.id) },
-                    modifier = Modifier.padding(end = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Remove from Playlist",
-                        tint = NocturnePalette.TextMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (!isSelectionMode) {
+                    IconButton(
+                        onClick = { onRemoveSong(song.id) },
+                        modifier = Modifier.padding(end = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Remove from Playlist",
+                            tint = NocturnePalette.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1633,6 +2190,9 @@ private fun CollectionTrackListDetailView(
     songs: List<Song>,
     currentSong: Song?,
     isPlaying: Boolean,
+    isSelectionMode: Boolean,
+    selectedSongIds: Set<Long>,
+    onToggleSongSelection: (Long) -> Unit,
     onBack: () -> Unit,
     onPlayAll: (Boolean) -> Unit,
     onPlaySongAt: (Int) -> Unit,
@@ -1660,6 +2220,17 @@ private fun CollectionTrackListDetailView(
                     )
                 }
                 Spacer(modifier = Modifier.width(6.dp))
+                if (!artworkUri.isNullOrBlank()) {
+                    ArtworkImage(
+                        artworkUri = artworkUri,
+                        contentDescription = title,
+                        shape = RoundedCornerShape(10.dp),
+                        seedTitle = title,
+                        iconSize = 20.dp,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title,
@@ -1706,7 +2277,13 @@ private fun CollectionTrackListDetailView(
                 song = song,
                 isCurrentSong = currentSong?.id == song.id,
                 isPlaying = isPlaying,
-                onClick = { onPlaySongAt(idx) },
+                isSelectionMode = isSelectionMode,
+                isSelected = song.id in selectedSongIds,
+                onClick = {
+                    if (isSelectionMode) onToggleSongSelection(song.id)
+                    else onPlaySongAt(idx)
+                },
+                onLongClick = { onToggleSongSelection(song.id) },
                 onFavoriteClick = { onToggleSongFavorite(song) },
                 onMoreClick = { onOpenTrackContext(song) }
             )

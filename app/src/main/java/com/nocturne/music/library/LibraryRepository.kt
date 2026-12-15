@@ -14,23 +14,40 @@ import com.nocturne.music.model.Album
 import com.nocturne.music.model.AlbumSortOption
 import com.nocturne.music.model.Artist
 import com.nocturne.music.model.ArtistSortOption
+import com.nocturne.music.model.FolderTreeNode
+import com.nocturne.music.model.FolderTreeSnapshot
 import com.nocturne.music.model.Genre
 import com.nocturne.music.model.ListeningHistoryEntry
+import com.nocturne.music.model.ListeningStats
 import com.nocturne.music.model.MusicFolder
 import com.nocturne.music.model.Playlist
+import com.nocturne.music.model.QuickPickItem
 import com.nocturne.music.model.SearchResults
+import com.nocturne.music.model.SmartPlaylist
+import com.nocturne.music.model.SmartPlaylistType
 import com.nocturne.music.model.Song
 import com.nocturne.music.model.SongSortOption
 import com.nocturne.music.model.SortDirection
+import com.nocturne.music.model.StatsPeriod
+import com.nocturne.music.model.TopAlbumStat
+import com.nocturne.music.model.TopArtistStat
+import com.nocturne.music.model.TopSongStat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
@@ -40,8 +57,11 @@ import javax.inject.Singleton
 class LibraryRepository @Inject constructor(
     private val musicDao: MusicDao,
     private val mediaStoreScanner: MediaStoreScanner,
-    private val preferencesRepository: UserPreferencesRepository
+    private val preferencesRepository: UserPreferencesRepository,
+    private val audioTagWriter: AudioTagWriter
 ) {
+    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scanMutex = Mutex()
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
@@ -62,13 +82,17 @@ class LibraryRepository @Inject constructor(
                 )
             } ?: model
         }
-    }.flowOn(Dispatchers.Default)
+    }
+        .flowOn(Dispatchers.Default)
+        .shareIn(repositoryScope, SharingStarted.WhileSubscribed(5000), replay = 1)
 
     val songsFlow: Flow<List<Song>> = combine(
         rawSongsFlow,
         preferencesRepository.userSettingsFlow
-    ) { songs, settings ->
-        sortSongs(songs, settings.songSortOption, settings.songSortDirection)
+            .map { it.songSortOption to it.songSortDirection }
+            .distinctUntilChanged()
+    ) { songs, (sortOption, sortDirection) ->
+        sortSongs(songs, sortOption, sortDirection)
     }.flowOn(Dispatchers.Default)
 
     val favoriteSongsFlow: Flow<List<Song>> = rawSongsFlow.map { songs ->
@@ -96,7 +120,9 @@ class LibraryRepository @Inject constructor(
         musicDao.observeFavoriteAlbumIds(),
         musicDao.observePinnedAlbums(),
         preferencesRepository.userSettingsFlow
-    ) { songs, favAlbumIds, pinnedAlbums, settings ->
+            .map { it.albumSortOption }
+            .distinctUntilChanged()
+    ) { songs, favAlbumIds, pinnedAlbums, albumSortOption ->
         val favSet = favAlbumIds.toHashSet()
         val pinnedMap = pinnedAlbums.associateBy({ it.albumId }, { it.pinnedAtMs })
         val grouped = songs.groupBy { it.albumId }
@@ -120,19 +146,30 @@ class LibraryRepository @Inject constructor(
                     songs = sortedTracks
                 )
             }
-        sortAlbums(grouped, settings.albumSortOption)
-    }.flowOn(Dispatchers.Default)
+        sortAlbums(grouped, albumSortOption)
+    }
+        .flowOn(Dispatchers.Default)
+        .shareIn(repositoryScope, SharingStarted.WhileSubscribed(5000), replay = 1)
 
     val favoriteAlbumsFlow: Flow<List<Album>> = albumsFlow.map { albums ->
         albums.filter { it.isFavorite }
     }
+
+    val recentQuickPicksFlow: Flow<List<QuickPickItem>> = combine(
+        rawSongsFlow,
+        albumsFlow
+    ) { songs, albums ->
+        buildRecentQuickPicks(songs = songs, albums = albums, limit = 8)
+    }.flowOn(Dispatchers.Default)
 
     val artistsFlow: Flow<List<Artist>> = combine(
         rawSongsFlow,
         albumsFlow,
         musicDao.observeFavoriteArtistIds(),
         preferencesRepository.userSettingsFlow
-    ) { songs, albums, favArtistIds, settings ->
+            .map { it.artistSortOption }
+            .distinctUntilChanged()
+    ) { songs, albums, favArtistIds, artistSortOption ->
         val favSet = favArtistIds.toHashSet()
         val albumsByArtist = albums.groupBy { it.artistId }
         val grouped = songs.groupBy { it.artistId }
@@ -142,7 +179,7 @@ class LibraryRepository @Inject constructor(
                 Artist(
                     id = artistId,
                     name = first.artist,
-                    albumCount = artistAlbums.size.coerceAtLeast(1),
+                    albumCount = artistAlbums.size,
                     songCount = artistSongs.size,
                     totalDurationMs = artistSongs.sumOf { it.durationMs },
                     artworkUri = artistSongs.firstNotNullOfOrNull { it.albumArtUri },
@@ -151,7 +188,7 @@ class LibraryRepository @Inject constructor(
                     songs = artistSongs.sortedBy { it.title.lowercase() }
                 )
             }
-        sortArtists(grouped, settings.artistSortOption)
+        sortArtists(grouped, artistSortOption)
     }.flowOn(Dispatchers.Default)
 
     val favoriteArtistsFlow: Flow<List<Artist>> = artistsFlow.map { artists ->
@@ -182,6 +219,10 @@ class LibraryRepository @Inject constructor(
                 songs = orderedSongs
             )
         }
+    }.flowOn(Dispatchers.Default)
+
+    val smartPlaylistsFlow: Flow<List<SmartPlaylist>> = rawSongsFlow.map { songs ->
+        buildSmartPlaylists(songs)
     }.flowOn(Dispatchers.Default)
 
     val genresFlow: Flow<List<Genre>> = rawSongsFlow.map { songs ->
@@ -233,8 +274,8 @@ class LibraryRepository @Inject constructor(
         activeFolders + excludedOnly
     }.flowOn(Dispatchers.Default)
 
-    val listeningHistoryFlow: Flow<List<ListeningHistoryEntry>> = combine(
-        musicDao.observePlayHistory(100),
+    val fullListeningHistoryFlow: Flow<List<ListeningHistoryEntry>> = combine(
+        musicDao.observePlayHistory(5000),
         rawSongsFlow
     ) { historyEntities, songs ->
         val songMap = songs.associateBy { it.id }
@@ -247,6 +288,12 @@ class LibraryRepository @Inject constructor(
                 listenedDurationMs = entry.listenedDurationMs
             )
         }
+    }
+        .flowOn(Dispatchers.Default)
+        .shareIn(repositoryScope, SharingStarted.WhileSubscribed(5000), replay = 1)
+
+    val listeningHistoryFlow: Flow<List<ListeningHistoryEntry>> = fullListeningHistoryFlow.map { entries ->
+        entries.take(100)
     }.flowOn(Dispatchers.Default)
 
     val searchHistoryFlow: Flow<List<String>> = musicDao.observeSearchHistory()
@@ -256,31 +303,30 @@ class LibraryRepository @Inject constructor(
         .map { list -> list.map { it.folderPath } }
 
     suspend fun refreshLibraryFromMediaStore(): Int = withContext(Dispatchers.IO) {
-        if (_isScanning.value) return@withContext _lastScanCount.value
-        _isScanning.value = true
-        try {
-            val settings = preferencesRepository.userSettingsFlow.first()
-            val excluded = musicDao.getExcludedFolderPathsOnce().toSet()
-            val existingSongs = musicDao.getAllSongsOnce().associateBy { it.id }
+        scanMutex.withLock {
+            _isScanning.value = true
+            try {
+                val settings = preferencesRepository.userSettingsFlow.first()
+                val excluded = musicDao.getExcludedFolderPathsOnce().toSet()
+                val existingSongs = musicDao.getAllSongsOnce().associateBy { it.id }
 
-            val scannedEntities = mediaStoreScanner.scanDeviceMusic(
-                minDurationSec = settings.minimumTrackDurationSec,
-                ignoreRingtones = settings.ignoreRingtoneAndNotificationFolders,
-                excludedFolders = excluded,
-                existingSongsById = existingSongs
-            )
+                val scanResult = mediaStoreScanner.scanDeviceMusic(
+                    minDurationSec = settings.minimumTrackDurationSec,
+                    ignoreRingtones = settings.ignoreRingtoneAndNotificationFolders,
+                    excludedFolders = excluded,
+                    existingSongsById = existingSongs
+                )
 
-            if (scannedEntities.isNotEmpty()) {
-                musicDao.upsertSongs(scannedEntities)
-                musicDao.deleteSongsNotIn(scannedEntities.map { it.id })
-            } else if (excluded.isNotEmpty()) {
-                musicDao.clearAllSongs()
+                if (scanResult.succeeded) {
+                    musicDao.syncScannedSongs(scanResult.songs)
+                    _lastScanCount.value = scanResult.songs.size
+                    scanResult.songs.size
+                } else {
+                    _lastScanCount.value
+                }
+            } finally {
+                _isScanning.value = false
             }
-
-            _lastScanCount.value = scannedEntities.size
-            scannedEntities.size
-        } finally {
-            _isScanning.value = false
         }
     }
 
@@ -362,14 +408,9 @@ class LibraryRepository @Inject constructor(
         }
     }
 
-    suspend fun recordSongPlayed(songId: Long, listenedDurationMs: Long = 0L) = withContext(Dispatchers.IO) {
+    suspend fun recordSongPlayed(songId: Long, listenedDurationMs: Long = 0L): Long = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val currentTop8RecentIds = musicDao.getRecentlyPlayedSongIdsOnce(limit = 8)
-        if (songId in currentTop8RecentIds) {
-            musicDao.incrementPlayCountOnly(songId)
-        } else {
-            musicDao.incrementPlayCount(songId, now)
-        }
+        musicDao.incrementPlayCount(songId, now)
         musicDao.insertPlayHistory(
             PlayHistoryEntity(
                 songId = songId,
@@ -377,6 +418,11 @@ class LibraryRepository @Inject constructor(
                 listenedDurationMs = listenedDurationMs
             )
         )
+    }
+
+    suspend fun updatePlayHistoryDuration(historyId: Long, listenedDurationMs: Long) = withContext(Dispatchers.IO) {
+        if (historyId <= 0L || listenedDurationMs < 0L) return@withContext
+        musicDao.updatePlayHistoryDuration(historyId, listenedDurationMs)
     }
 
     suspend fun createPlaylist(name: String, description: String = "", initialSongIds: List<Long> = emptyList()): Long =
@@ -411,11 +457,11 @@ class LibraryRepository @Inject constructor(
     }
 
     suspend fun deletePlaylist(playlistId: Long) = withContext(Dispatchers.IO) {
-        musicDao.clearPlaylistSongs(playlistId)
-        musicDao.deletePlaylistById(playlistId)
+        musicDao.deletePlaylistAndSongs(playlistId)
     }
 
     suspend fun addSongToPlaylist(playlistId: Long, songId: Long) = withContext(Dispatchers.IO) {
+        if (musicDao.countSongInPlaylist(playlistId, songId) > 0) return@withContext
         val nextPos = musicDao.getMaxPositionInPlaylist(playlistId) + 1
         musicDao.insertPlaylistSongCrossRef(
             PlaylistSongCrossRef(
@@ -424,22 +470,55 @@ class LibraryRepository @Inject constructor(
                 position = nextPos
             )
         )
+        musicDao.touchPlaylist(playlistId, System.currentTimeMillis())
+    }
+
+    suspend fun addSongsToPlaylist(playlistId: Long, songIds: List<Long>): Int = withContext(Dispatchers.IO) {
+        if (songIds.isEmpty()) return@withContext 0
+        val existingIds = musicDao.getPlaylistCrossRefsOnce(playlistId).mapTo(HashSet()) { it.songId }
+        val toAdd = songIds.distinct().filter { it !in existingIds }
+        if (toAdd.isEmpty()) return@withContext 0
+        var pos = musicDao.getMaxPositionInPlaylist(playlistId) + 1
+        val refs = toAdd.map { songId ->
+            PlaylistSongCrossRef(
+                playlistId = playlistId,
+                songId = songId,
+                position = pos++
+            )
+        }
+        musicDao.insertPlaylistSongCrossRefs(refs)
+        musicDao.touchPlaylist(playlistId, System.currentTimeMillis())
+        toAdd.size
+    }
+
+    suspend fun markSongsFavorite(songIds: List<Long>) = withContext(Dispatchers.IO) {
+        if (songIds.isEmpty()) return@withContext
+        songIds.distinct().chunked(500).forEach { chunk ->
+            musicDao.markSongsFavorite(chunk)
+        }
     }
 
     suspend fun removeSongFromPlaylist(playlistId: Long, songId: Long) = withContext(Dispatchers.IO) {
         musicDao.removeSongFromPlaylist(playlistId, songId)
+        musicDao.touchPlaylist(playlistId, System.currentTimeMillis())
     }
 
     suspend fun reorderPlaylistSongs(playlistId: Long, orderedSongIds: List<Long>) = withContext(Dispatchers.IO) {
-        musicDao.clearPlaylistSongs(playlistId)
-        val crossRefs = orderedSongIds.mapIndexed { idx, songId ->
+        val existingAddedAt = musicDao.getPlaylistCrossRefsOnce(playlistId)
+            .associate { it.songId to it.addedAtMs }
+        val crossRefs = orderedSongIds.distinct().mapIndexed { idx, songId ->
             PlaylistSongCrossRef(
                 playlistId = playlistId,
                 songId = songId,
-                position = idx
+                position = idx,
+                addedAtMs = existingAddedAt[songId] ?: System.currentTimeMillis()
             )
         }
-        musicDao.insertPlaylistSongCrossRefs(crossRefs)
+        musicDao.replacePlaylistSongs(
+            playlistId = playlistId,
+            crossRefs = crossRefs,
+            updatedAtMs = System.currentTimeMillis()
+        )
     }
 
     suspend fun updateSongMetadata(
@@ -448,8 +527,9 @@ class LibraryRepository @Inject constructor(
         artist: String,
         album: String,
         genre: String,
-        year: Int?
-    ) = withContext(Dispatchers.IO) {
+        year: Int?,
+        writeToFile: Boolean = false
+    ): AudioFileWriteResult = withContext(Dispatchers.IO) {
         musicDao.updateSongMetadataOverrides(
             songId = songId,
             title = title.trim().takeIf { it.isNotBlank() },
@@ -457,6 +537,18 @@ class LibraryRepository @Inject constructor(
             album = album.trim().takeIf { it.isNotBlank() },
             genre = genre.trim().takeIf { it.isNotBlank() },
             year = year?.takeIf { it > 0 }
+        )
+        if (!writeToFile) return@withContext AudioFileWriteResult.Success
+        val entity = musicDao.getSongById(songId)
+            ?: return@withContext AudioFileWriteResult.Failure("Song record not found")
+        audioTagWriter.writeAudioTags(
+            filePath = entity.filePath,
+            contentUriString = entity.contentUri,
+            title = title,
+            artist = artist,
+            album = album,
+            genre = genre,
+            year = year
         )
     }
 
@@ -469,7 +561,7 @@ class LibraryRepository @Inject constructor(
     }
 
     suspend fun enrichSongAudioSpecs(song: Song) = withContext(Dispatchers.IO) {
-        val specs = mediaStoreScanner.inspectExtendedAudioSpecs(song.contentUri)
+        val specs = mediaStoreScanner.inspectExtendedAudioSpecs(song.contentUri, song.filePath)
         musicDao.updateExtendedAudioSpecs(
             songId = song.id,
             bitrateKbps = specs.bitrateKbps.takeIf { it > 0 } ?: song.bitrateKbps,
@@ -510,7 +602,23 @@ class LibraryRepository @Inject constructor(
 
     suspend fun getSongsByIdsOrdered(songIds: List<Long>): List<Song> = withContext(Dispatchers.IO) {
         if (songIds.isEmpty()) return@withContext emptyList()
-        val map = musicDao.getSongsByIds(songIds).associate { it.id to it.toDomainModel() }
+        val artMap = musicDao.getAllCustomArtworkOnce().associateBy { it.songId }
+        val map = songIds.distinct()
+            .chunked(500)
+            .flatMap { chunk -> musicDao.getSongsByIds(chunk) }
+            .associate { entity ->
+                val model = entity.toDomainModel()
+                val custom = artMap[model.id]
+                val resolved = if (custom != null) {
+                    model.copy(
+                        albumArtUri = custom.artworkPath,
+                        customArtworkUpdatedAtMs = custom.updatedAtMs
+                    )
+                } else {
+                    model
+                }
+                resolved.id to resolved
+            }
         songIds.mapNotNull { map[it] }
     }
 
@@ -548,6 +656,296 @@ class LibraryRepository @Inject constructor(
             ArtistSortOption.NAME -> artists.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
             ArtistSortOption.SONG_COUNT -> artists.sortedByDescending { it.songCount }
             ArtistSortOption.ALBUM_COUNT -> artists.sortedByDescending { it.albumCount }
+        }
+
+        fun buildRecentQuickPicks(
+            songs: List<Song>,
+            albums: List<Album>,
+            limit: Int = 8
+        ): List<QuickPickItem> {
+            if (songs.isEmpty() || limit <= 0) return emptyList()
+            val albumsById = albums.associateBy { it.id }
+            val seenAlbumIds = HashSet<Long>()
+            val result = ArrayList<QuickPickItem>(limit)
+
+            val playedSongs = songs
+                .asSequence()
+                .filter { it.lastPlayedAtMs > 0L }
+                .sortedByDescending { it.lastPlayedAtMs }
+
+            for (song in playedSongs) {
+                val album = albumsById[song.albumId]
+                if (album != null && album.songCount > 1) {
+                    if (seenAlbumIds.add(album.id)) {
+                        result.add(
+                            QuickPickItem.AlbumItem(
+                                album = album,
+                                lastPlayedSong = song
+                            )
+                        )
+                    }
+                } else {
+                    result.add(QuickPickItem.SongItem(song = song))
+                }
+                if (result.size >= limit) break
+            }
+            return result
+        }
+
+        fun buildSmartPlaylists(songs: List<Song>): List<SmartPlaylist> {
+            if (songs.isEmpty()) return emptyList()
+            val mostPlayed = songs
+                .asSequence()
+                .filter { it.playCount > 0 }
+                .sortedWith(compareByDescending<Song> { it.playCount }.thenByDescending { it.lastPlayedAtMs })
+                .take(40)
+                .toList()
+
+            val losslessExtensions = setOf("FLAC", "WAV", "ALAC", "APE", "WV", "DSD", "DSF")
+            val hires = songs
+                .asSequence()
+                .filter { song ->
+                    val ext = song.filePath.substringAfterLast('.', "").uppercase()
+                    ext in losslessExtensions ||
+                        song.mimeType.contains("flac", ignoreCase = true) ||
+                        song.mimeType.contains("wav", ignoreCase = true) ||
+                        song.sampleRateHz > 44100 ||
+                        song.bitrateKbps >= 320
+                }
+                .sortedWith(compareByDescending<Song> { it.sampleRateHz }.thenByDescending { it.bitrateKbps }.thenBy { it.title.lowercase() })
+                .take(60)
+                .toList()
+
+            val forgottenFavorites = songs
+                .asSequence()
+                .filter { it.isFavorite }
+                .sortedWith(compareBy<Song> { it.lastPlayedAtMs }.thenBy { it.playCount }.thenBy { it.title.lowercase() })
+                .take(40)
+                .toList()
+
+            val recentlyAdded = songs
+                .asSequence()
+                .sortedByDescending { it.dateAddedSec }
+                .take(40)
+                .toList()
+
+            return listOfNotNull(
+                mostPlayed.takeIf { it.isNotEmpty() }?.let { SmartPlaylist(SmartPlaylistType.MOST_PLAYED, it) },
+                hires.takeIf { it.isNotEmpty() }?.let { SmartPlaylist(SmartPlaylistType.HIRES_LOSSLESS, it) },
+                forgottenFavorites.takeIf { it.isNotEmpty() }?.let { SmartPlaylist(SmartPlaylistType.FORGOTTEN_FAVORITES, it) },
+                recentlyAdded.takeIf { it.isNotEmpty() }?.let { SmartPlaylist(SmartPlaylistType.RECENTLY_ADDED, it) }
+            )
+        }
+
+        fun computeListeningStats(
+            history: List<ListeningHistoryEntry>,
+            period: StatsPeriod,
+            nowMs: Long = System.currentTimeMillis()
+        ): ListeningStats {
+            val cutoff = period.windowMs?.let { nowMs - it }
+            val filtered = if (cutoff != null) {
+                history.filter { it.playedAtMs >= cutoff }
+            } else {
+                history
+            }
+            if (filtered.isEmpty()) return ListeningStats(period = period)
+
+            var totalListenedMs = 0L
+            val songGroups = LinkedHashMap<Long, Pair<Song, Pair<Int, Long>>>()
+            val albumAcc = LinkedHashMap<Long, TopAlbumStat>()
+            val artistAcc = LinkedHashMap<Long, TopArtistStat>()
+
+            for (entry in filtered) {
+                val effectiveDuration = if (entry.listenedDurationMs > 0L) {
+                    entry.listenedDurationMs
+                } else {
+                    entry.song.durationMs
+                }
+                totalListenedMs += effectiveDuration
+
+                val existingSong = songGroups[entry.song.id]
+                songGroups[entry.song.id] = if (existingSong == null) {
+                    entry.song to (1 to effectiveDuration)
+                } else {
+                    existingSong.first to ((existingSong.second.first + 1) to (existingSong.second.second + effectiveDuration))
+                }
+
+                val existingAlbum = albumAcc[entry.song.albumId]
+                albumAcc[entry.song.albumId] = if (existingAlbum == null) {
+                    TopAlbumStat(
+                        albumId = entry.song.albumId,
+                        title = entry.song.album,
+                        artist = entry.song.artist,
+                        artworkUri = entry.song.albumArtUri,
+                        playCount = 1,
+                        listenedDurationMs = effectiveDuration
+                    )
+                } else {
+                    existingAlbum.copy(
+                        playCount = existingAlbum.playCount + 1,
+                        listenedDurationMs = existingAlbum.listenedDurationMs + effectiveDuration,
+                        artworkUri = existingAlbum.artworkUri ?: entry.song.albumArtUri
+                    )
+                }
+
+                val existingArtist = artistAcc[entry.song.artistId]
+                artistAcc[entry.song.artistId] = if (existingArtist == null) {
+                    TopArtistStat(
+                        artistId = entry.song.artistId,
+                        name = entry.song.artist,
+                        artworkUri = entry.song.albumArtUri,
+                        playCount = 1,
+                        listenedDurationMs = effectiveDuration
+                    )
+                } else {
+                    existingArtist.copy(
+                        playCount = existingArtist.playCount + 1,
+                        listenedDurationMs = existingArtist.listenedDurationMs + effectiveDuration,
+                        artworkUri = existingArtist.artworkUri ?: entry.song.albumArtUri
+                    )
+                }
+            }
+
+            val topSongs = songGroups.values
+                .map { (song, counts) ->
+                    TopSongStat(
+                        song = song,
+                        playCount = counts.first,
+                        listenedDurationMs = counts.second
+                    )
+                }
+                .sortedWith(compareByDescending<TopSongStat> { it.playCount }.thenByDescending { it.listenedDurationMs })
+                .take(15)
+
+            val topAlbums = albumAcc.values
+                .sortedWith(compareByDescending<TopAlbumStat> { it.playCount }.thenByDescending { it.listenedDurationMs })
+                .take(10)
+
+            val topArtists = artistAcc.values
+                .sortedWith(compareByDescending<TopArtistStat> { it.playCount }.thenByDescending { it.listenedDurationMs })
+                .take(10)
+
+            return ListeningStats(
+                period = period,
+                totalPlayCount = filtered.size,
+                totalListenedMs = totalListenedMs,
+                uniqueSongsCount = songGroups.size,
+                topSongs = topSongs,
+                topAlbums = topAlbums,
+                topArtists = topArtists
+            )
+        }
+
+        fun buildFolderTreeSnapshot(
+            folders: List<MusicFolder>,
+            currentPath: String? = null
+        ): FolderTreeSnapshot {
+            if (folders.isEmpty()) {
+                return FolderTreeSnapshot(
+                    rootPath = "/",
+                    currentPath = "/",
+                    parentPath = null,
+                    breadcrumbs = emptyList(),
+                    subfolders = emptyList(),
+                    directSongs = emptyList(),
+                    recursiveSongs = emptyList()
+                )
+            }
+
+            fun normalizePath(raw: String): String {
+                val trimmed = raw.trim().replace('\\', '/').trimEnd('/')
+                return if (trimmed.isEmpty()) "/" else trimmed
+            }
+
+            val normalizedFolders = folders.map { it.copy(path = normalizePath(it.path)) }
+            val commonSegments = normalizedFolders
+                .map { path -> path.path.trimStart('/').split('/').filter { it.isNotEmpty() } }
+                .reduce { acc, segs ->
+                    acc.zip(segs).takeWhile { (a, b) -> a == b }.map { it.first }
+                }
+
+            var rootPath = if (commonSegments.isEmpty()) "/" else "/" + commonSegments.joinToString("/")
+            // If all tracks live inside one single folder, step up one level so the root browser shows that folder entry
+            if (normalizedFolders.size == 1 && rootPath != "/" && rootPath.contains('/')) {
+                val parent = rootPath.substringBeforeLast('/')
+                if (parent.isNotBlank()) rootPath = parent
+            }
+
+            val requested = currentPath?.let(::normalizePath)
+            val resolvedCurrent = if (requested != null && (requested == rootPath || requested.startsWith("$rootPath/") || rootPath == "/")) {
+                requested
+            } else {
+                rootPath
+            }
+
+            val parentPath = if (resolvedCurrent == rootPath || resolvedCurrent == "/") {
+                null
+            } else {
+                val parent = resolvedCurrent.substringBeforeLast('/')
+                if (parent.isBlank()) "/" else parent
+            }
+
+            val prefix = if (resolvedCurrent == "/") "/" else "$resolvedCurrent/"
+            val childBuckets = LinkedHashMap<String, MutableList<MusicFolder>>()
+            val directSongs = mutableListOf<Song>()
+            val recursiveSongs = mutableListOf<Song>()
+
+            for (folder in normalizedFolders) {
+                if (folder.path == resolvedCurrent) {
+                    if (!folder.isExcluded) {
+                        directSongs.addAll(folder.songs)
+                        recursiveSongs.addAll(folder.songs)
+                    }
+                } else if (folder.path.startsWith(prefix)) {
+                    val remainder = folder.path.removePrefix(prefix)
+                    val childSegment = remainder.substringBefore('/')
+                    if (childSegment.isNotBlank()) {
+                        val childPath = if (resolvedCurrent == "/") "/$childSegment" else "$resolvedCurrent/$childSegment"
+                        childBuckets.getOrPut(childPath) { mutableListOf() }.add(folder)
+                        if (!folder.isExcluded) {
+                            recursiveSongs.addAll(folder.songs)
+                        }
+                    }
+                }
+            }
+
+            val subfolders = childBuckets.entries.map { (childPath, bucket) ->
+                val activeBucket = bucket.filter { !it.isExcluded }
+                val exact = bucket.firstOrNull { it.path == childPath }
+                val descendantDirs = bucket.count { it.path != childPath }
+                FolderTreeNode(
+                    path = childPath,
+                    name = childPath.substringAfterLast('/').ifBlank { childPath },
+                    songCount = activeBucket.sumOf { it.songCount },
+                    subfolderCount = descendantDirs,
+                    totalDurationMs = activeBucket.sumOf { it.totalDurationMs },
+                    isExcluded = exact?.isExcluded == true && activeBucket.isEmpty(),
+                    previewArtworkUri = activeBucket.firstNotNullOfOrNull { f -> f.songs.firstNotNullOfOrNull { it.albumArtUri } }
+                )
+            }.sortedWith(compareBy<FolderTreeNode> { it.isExcluded }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+
+            val breadcrumbs = buildList {
+                val rootLabel = if (rootPath == "/") "Device Storage" else rootPath.substringAfterLast('/')
+                add(rootPath to rootLabel)
+                if (resolvedCurrent != rootPath) {
+                    val rel = resolvedCurrent.removePrefix(if (rootPath == "/") "/" else "$rootPath/")
+                    var running = rootPath
+                    for (seg in rel.split('/').filter { it.isNotBlank() }) {
+                        running = if (running == "/") "/$seg" else "$running/$seg"
+                        add(running to seg)
+                    }
+                }
+            }
+
+            return FolderTreeSnapshot(
+                rootPath = rootPath,
+                currentPath = resolvedCurrent,
+                parentPath = parentPath,
+                breadcrumbs = breadcrumbs,
+                subfolders = subfolders,
+                directSongs = directSongs.sortedBy { it.title.lowercase() },
+                recursiveSongs = recursiveSongs
+            )
         }
     }
 }

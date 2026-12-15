@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Lyrics
@@ -41,11 +42,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.music.designsystem.LocalArtworkAtmosphere
 import com.nocturne.music.designsystem.NocturnePalette
 import com.nocturne.music.designsystem.liquidGlassPanel
@@ -66,6 +70,7 @@ import com.nocturne.music.model.LyricsLine
 import com.nocturne.music.model.LyricsSource
 import com.nocturne.music.model.TimeFormatUtils
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -89,14 +94,25 @@ fun SynchronizedLyricsView(
     onEditLyricsClick: () -> Unit,
     onFetchOnlineClick: () -> Unit,
     onAdjustOffsetMs: (Long) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    positionMsFlow: StateFlow<Long>? = null,
+    onExportLrcClick: (() -> Unit)? = null,
+    compactMode: Boolean = false
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
-    val activeLineIndex = remember(lyricsDocument, currentPositionMs) {
-        lyricsDocument.findActiveLineIndex(currentPositionMs)
+    val positionState = if (positionMsFlow != null) {
+        positionMsFlow.collectAsStateWithLifecycle()
+    } else {
+        rememberUpdatedState(currentPositionMs)
+    }
+
+    val activeLineIndex by remember(lyricsDocument) {
+        derivedStateOf {
+            lyricsDocument.findActiveLineIndex(positionState.value + 150L)
+        }
     }
 
     var userManualScrollActive by remember { mutableStateOf(false) }
@@ -166,7 +182,8 @@ fun SynchronizedLyricsView(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.Center)
-                        .padding(horizontal = 24.dp)
+                        .padding(horizontal = if (compactMode) 12.dp else 24.dp),
+                    compactMode = compactMode
                 )
             }
 
@@ -177,18 +194,19 @@ fun SynchronizedLyricsView(
                         lyricsDocument = lyricsDocument,
                         onImportLrcClick = onImportLrcClick,
                         onEditLyricsClick = onEditLyricsClick,
+                        onExportLrcClick = onExportLrcClick,
                         onAdjustOffsetMs = onAdjustOffsetMs
                     )
 
                     LazyColumn(
                         state = listState,
                         contentPadding = PaddingValues(
-                            start = 22.dp,
-                            end = 22.dp,
-                            top = 36.dp,
-                            bottom = 160.dp
+                            start = if (compactMode) 12.dp else 22.dp,
+                            end = if (compactMode) 12.dp else 22.dp,
+                            top = if (compactMode) 16.dp else 36.dp,
+                            bottom = if (compactMode) 96.dp else 160.dp
                         ),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (compactMode) 12.dp else 18.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
                         itemsIndexed(
@@ -203,10 +221,13 @@ fun SynchronizedLyricsView(
                                 isSynced = lyricsDocument.isSynced,
                                 isCurrent = isCurrent,
                                 isPassed = isPassed,
-                                adjustedPositionMs = (currentPositionMs - lyricsDocument.offsetMs).coerceAtLeast(0L),
+                                adjustedPositionProvider = {
+                                    (positionState.value - lyricsDocument.offsetMs).coerceAtLeast(0L)
+                                },
                                 fontSizePreference = fontSizePreference,
                                 wordLevelKaraokeEnabled = wordLevelKaraokeEnabled,
                                 accentColor = atmosphere.primaryAccent,
+                                compactMode = compactMode,
                                 onClick = {
                                     if (lyricsDocument.isSynced) {
                                         userManualScrollActive = false
@@ -240,7 +261,9 @@ fun SynchronizedLyricsView(
                                 userManualScrollActive = false
                                 coroutineScope.launch {
                                     if (activeLineIndex >= 0) {
-                                        listState.animateScrollToItem(activeLineIndex, -220)
+                                        val viewportHeight = listState.layoutInfo.viewportSize.height
+                                        val targetOffset = -(viewportHeight / 2 - 100)
+                                        listState.animateScrollToItem(activeLineIndex, targetOffset)
                                     }
                                 }
                             }
@@ -255,7 +278,7 @@ fun SynchronizedLyricsView(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Resync to ${TimeFormatUtils.formatDurationMillis(currentPositionMs)}",
+                            text = "Resync to ${TimeFormatUtils.formatDurationMillis(positionState.value)}",
                             style = MaterialTheme.typography.labelLarge,
                             color = NocturnePalette.TextPrimary
                         )
@@ -271,19 +294,21 @@ private fun LyricsMetadataToolbar(
     lyricsDocument: LyricsDocument,
     onImportLrcClick: () -> Unit,
     onEditLyricsClick: () -> Unit,
+    onExportLrcClick: (() -> Unit)?,
     onAdjustOffsetMs: (Long) -> Unit
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 6.dp),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.weight(1f, fill = false)
         ) {
             Box(
                 modifier = Modifier
@@ -293,13 +318,14 @@ private fun LyricsMetadataToolbar(
             ) {
                 val badge = buildString {
                     append(lyricsDocument.source.label)
-                    if (lyricsDocument.hasWordSync) append(" • Word Karaoke")
+                    if (lyricsDocument.hasWordSync) append(" • Karaoke")
                     else if (lyricsDocument.isSynced) append(" • Synced")
                 }
                 Text(
                     text = badge,
                     style = MaterialTheme.typography.labelSmall,
-                    color = atmosphere.primaryAccent
+                    color = atmosphere.primaryAccent,
+                    maxLines = 1
                 )
             }
 
@@ -308,7 +334,8 @@ private fun LyricsMetadataToolbar(
                 Text(
                     text = "${sign}${lyricsDocument.offsetMs}ms",
                     style = MaterialTheme.typography.labelSmall,
-                    color = NocturnePalette.TextSecondary
+                    color = NocturnePalette.TextSecondary,
+                    maxLines = 1
                 )
             }
         }
@@ -335,6 +362,19 @@ private fun LyricsMetadataToolbar(
                         contentDescription = "Lyrics Later (+100ms)",
                         tint = NocturnePalette.TextSecondary,
                         modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            if (onExportLrcClick != null) {
+                IconButton(
+                    onClick = onExportLrcClick,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "Export .LRC File",
+                        tint = NocturnePalette.TextSecondary,
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }
@@ -371,10 +411,11 @@ private fun LyricsLineItem(
     isSynced: Boolean,
     isCurrent: Boolean,
     isPassed: Boolean,
-    adjustedPositionMs: Long,
+    adjustedPositionProvider: () -> Long,
     fontSizePreference: LyricsFontSize,
     wordLevelKaraokeEnabled: Boolean,
     accentColor: Color,
+    compactMode: Boolean,
     onClick: () -> Unit
 ) {
     val scale by animateFloatAsState(
@@ -403,11 +444,9 @@ private fun LyricsLineItem(
         label = "lyricColor"
     )
 
-    val fontSizeSp = if (isCurrent || !isSynced) {
-        fontSizePreference.activeSp.sp
-    } else {
-        fontSizePreference.inactiveSp.sp
-    }
+    val baseActive = if (compactMode) (fontSizePreference.activeSp - 4f).coerceAtLeast(16f) else fontSizePreference.activeSp
+    val baseInactive = if (compactMode) (fontSizePreference.inactiveSp - 2f).coerceAtLeast(13f) else fontSizePreference.inactiveSp
+    val fontSizeSp = if (isCurrent || !isSynced) baseActive.sp else baseInactive.sp
 
     Column(
         modifier = Modifier
@@ -419,9 +458,10 @@ private fun LyricsLineItem(
                 if (isCurrent) accentColor.copy(alpha = 0.10f) else Color.Transparent
             )
             .clickable(enabled = isSynced, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(horizontal = if (compactMode) 10.dp else 14.dp, vertical = if (compactMode) 8.dp else 10.dp)
     ) {
         if (isCurrent && wordLevelKaraokeEnabled && line.hasWordTimestamps) {
+            val adjustedPositionMs = adjustedPositionProvider()
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -483,7 +523,8 @@ private fun EmptyLyricsFallbackCard(
     onImportLrcClick: () -> Unit,
     onEditLyricsClick: () -> Unit,
     onFetchOnlineClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compactMode: Boolean = false
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
     val shape = RoundedCornerShape(22.dp)
@@ -496,7 +537,7 @@ private fun EmptyLyricsFallbackCard(
                 fillAlpha = 0.12f,
                 borderAlpha = 0.25f
             )
-            .padding(24.dp),
+            .padding(if (compactMode) 16.dp else 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(

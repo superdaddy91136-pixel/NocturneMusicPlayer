@@ -56,6 +56,18 @@ class QueueManager(
         }
     }
 
+    /**
+     * Restores an already-ordered queue (including an already-shuffled order) without re-shuffling it.
+     */
+    fun restoreQueue(songs: List<Song>, currentIndex: Int, shuffle: Boolean) {
+        originalList.clear()
+        originalList.addAll(songs)
+        activeQueue.clear()
+        activeQueue.addAll(songs)
+        shuffleEnabled = shuffle
+        this.currentIndex = if (songs.isEmpty()) -1 else currentIndex.coerceIn(0, songs.lastIndex)
+    }
+
     fun setShuffle(enabled: Boolean): Int {
         if (shuffleEnabled == enabled) return currentIndex
         shuffleEnabled = enabled
@@ -70,7 +82,8 @@ class QueueManager(
         } else {
             activeQueue.clear()
             activeQueue.addAll(originalList)
-            currentIndex = activeQueue.indexOfFirst { it.id == anchor.id }.coerceAtLeast(0)
+            val exactMatch = activeQueue.indexOfFirst { it === anchor }
+            currentIndex = if (exactMatch >= 0) exactMatch else activeQueue.indexOfFirst { it.id == anchor.id }.coerceAtLeast(0)
         }
         return currentIndex
     }
@@ -96,23 +109,65 @@ class QueueManager(
 
     fun playNext(song: Song): Int {
         if (activeQueue.isEmpty()) {
-            setQueue(listOf(song), 0, shuffle = false)
+            setQueue(listOf(song), 0, shuffle = shuffleEnabled)
             return 0
         }
         val insertIndex = (currentIndex + 1).coerceIn(0, activeQueue.size)
+        val anchor = currentSong
         activeQueue.add(insertIndex, song)
-        originalList.add(song)
+        if (!shuffleEnabled) {
+            originalList.add(insertIndex.coerceIn(0, originalList.size), song)
+        } else {
+            val origIdx = anchor?.let { a -> originalList.indexOfFirst { it.id == a.id } } ?: -1
+            if (origIdx >= 0) {
+                originalList.add((origIdx + 1).coerceAtMost(originalList.size), song)
+            } else {
+                originalList.add(song)
+            }
+        }
         return insertIndex
     }
 
     fun addToQueue(song: Song): Int {
         if (activeQueue.isEmpty()) {
-            setQueue(listOf(song), 0, shuffle = false)
+            setQueue(listOf(song), 0, shuffle = shuffleEnabled)
             return 0
         }
         activeQueue.add(song)
         originalList.add(song)
         return activeQueue.lastIndex
+    }
+
+    fun playAllNext(songs: List<Song>): Int {
+        if (songs.isEmpty()) return -1
+        if (activeQueue.isEmpty()) {
+            setQueue(songs, 0, shuffle = shuffleEnabled)
+            return 0
+        }
+        val insertIndex = (currentIndex + 1).coerceIn(0, activeQueue.size)
+        val anchor = currentSong
+        activeQueue.addAll(insertIndex, songs)
+        if (!shuffleEnabled) {
+            originalList.addAll(insertIndex.coerceIn(0, originalList.size), songs)
+        } else {
+            val origIdx = anchor?.let { a -> originalList.indexOfFirst { it.id == a.id } } ?: -1
+            if (origIdx >= 0) {
+                originalList.addAll((origIdx + 1).coerceAtMost(originalList.size), songs)
+            } else {
+                originalList.addAll(songs)
+            }
+        }
+        return insertIndex
+    }
+
+    fun addAllToQueue(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        if (activeQueue.isEmpty()) {
+            setQueue(songs, 0, shuffle = shuffleEnabled)
+            return
+        }
+        activeQueue.addAll(songs)
+        originalList.addAll(songs)
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean {
@@ -121,6 +176,10 @@ class QueueManager(
         }
         val item = activeQueue.removeAt(fromIndex)
         activeQueue.add(toIndex, item)
+        if (!shuffleEnabled && fromIndex in originalList.indices && toIndex in 0..originalList.size) {
+            val origItem = originalList.removeAt(fromIndex)
+            originalList.add(toIndex.coerceIn(0, originalList.size), origItem)
+        }
         when {
             currentIndex == fromIndex -> currentIndex = toIndex
             fromIndex < currentIndex && toIndex >= currentIndex -> currentIndex -= 1

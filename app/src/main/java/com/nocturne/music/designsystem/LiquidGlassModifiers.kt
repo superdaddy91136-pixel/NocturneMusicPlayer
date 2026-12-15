@@ -74,4 +74,33 @@ fun Modifier.artworkAmbientCanvas(
     atmosphere: ArtworkAtmosphere,
     style: DynamicBackgroundStyle = DynamicBackgroundStyle.LIQUID_AMBIENT,
     intensity: Float = 1.0f
-): Modifier = this.background(NocturnePalette.AmoledBlack)
+): Modifier = when (style) {
+    DynamicBackgroundStyle.PURE_AMOLED -> this.background(NocturnePalette.AmoledBlack)
+    DynamicBackgroundStyle.DEEP_MATTE -> this.drawBehind {
+        drawRect(NocturnePalette.AmoledBlack)
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    atmosphere.deepBackdrop.copy(alpha = (0.55f * intensity).coerceIn(0f, 1f)),
+                    NocturnePalette.AmoledBlack
+                ),
+                startY = 0f,
+                endY = size.height * 0.55f
+            )
+        )
+    }
+    DynamicBackgroundStyle.LIQUID_AMBIENT -> this.drawBehind {
+        drawRect(NocturnePalette.AmoledBlack)
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    atmosphere.deepBackdrop.copy(alpha = (0.85f * intensity).coerceIn(0f, 1f)),
+                    atmosphere.primaryAccent.copy(alpha = (0.14f * intensity).coerceIn(0f, 1f)),
+                    NocturnePalette.AmoledBlack
+                ),
+                center = Offset(size.width * 0.5f, size.height * 0.28f),
+                radius = maxOf(size.width, size.height) * 0.78f
+            )
+        )
+    }
+}

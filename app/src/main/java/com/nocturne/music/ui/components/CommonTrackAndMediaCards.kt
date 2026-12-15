@@ -6,16 +6,17 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -24,19 +25,25 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -68,12 +75,20 @@ fun SectionHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            color = NocturnePalette.TextPrimary,
-            modifier = Modifier.weight(1f)
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                color = NocturnePalette.TextPrimary
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NocturnePalette.TextSecondary
+                )
+            }
+        }
         if (actionLabel != null && onActionClick != null) {
             Box(
                 modifier = Modifier
@@ -101,12 +116,33 @@ fun SongRowItem(
     onFavoriteClick: () -> Unit,
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier,
-    trackIndexNumber: Int? = null
+    trackIndexNumber: Int? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
     val rowShape = RoundedCornerShape(14.dp)
 
-    val rowModifier = if (isCurrentSong) {
+    val clickMod = if (onLongClick != null) {
+        Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    } else {
+        Modifier.clickable(onClick = onClick)
+    }
+
+    val rowModifier = if (isSelected) {
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 3.dp)
+            .liquidGlassPanel(
+                shape = rowShape,
+                tintColor = NocturnePalette.EmeraldGlow,
+                fillAlpha = 0.20f,
+                borderAlpha = 0.45f
+            )
+            .then(clickMod)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    } else if (isCurrentSong) {
         modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 3.dp)
@@ -116,14 +152,14 @@ fun SongRowItem(
                 fillAlpha = 0.14f,
                 borderAlpha = 0.30f
             )
-            .clickable(onClick = onClick)
+            .then(clickMod)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     } else {
         modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 2.dp)
             .clip(rowShape)
-            .clickable(onClick = onClick)
+            .then(clickMod)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     }
 
@@ -224,25 +260,36 @@ fun SongRowItem(
             }
         }
 
-        FavoriteButton(
-            isFavorite = song.isFavorite,
-            onClick = onFavoriteClick,
-            iconSize = 19.dp,
-            buttonSize = 36.dp,
-            unfavoriteColor = NocturnePalette.TextMuted,
-            modifier = Modifier
-        )
-
-        IconButton(
-            onClick = onMoreClick,
-            modifier = Modifier.size(36.dp)
-        ) {
+        if (isSelectionMode) {
             Icon(
-                imageVector = Icons.Rounded.MoreVert,
-                contentDescription = "Track Options",
-                tint = NocturnePalette.TextSecondary,
-                modifier = Modifier.size(20.dp)
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (isSelected) "Selected" else "Select Track",
+                tint = if (isSelected) NocturnePalette.EmeraldGlow else NocturnePalette.TextMuted,
+                modifier = Modifier
+                    .padding(horizontal = 6.dp)
+                    .size(24.dp)
             )
+        } else {
+            FavoriteButton(
+                isFavorite = song.isFavorite,
+                onClick = onFavoriteClick,
+                iconSize = 19.dp,
+                buttonSize = 36.dp,
+                unfavoriteColor = NocturnePalette.TextMuted,
+                modifier = Modifier
+            )
+
+            IconButton(
+                onClick = onMoreClick,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "Track Options",
+                    tint = NocturnePalette.TextSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
@@ -253,47 +300,64 @@ fun NowPlayingEqualizerBars(
     color: Color,
     modifier: Modifier = Modifier
 ) {
-    val transition = rememberInfiniteTransition(label = "eqBars")
-    val bar1 by transition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = if (isPlaying) 0.95f else 0.3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(420, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "b1"
-    )
-    val bar2 by transition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = if (isPlaying) 0.25f else 0.55f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(560, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "b2"
-    )
-    val bar3 by transition.animateFloat(
-        initialValue = 0.40f,
-        targetValue = if (isPlaying) 1.0f else 0.35f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(360, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "b3"
-    )
+    val bar1State = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "eqBars")
+        transition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(420, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "b1"
+        )
+    } else {
+        rememberUpdatedState(0.30f)
+    }
 
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-        verticalAlignment = Alignment.Bottom
-    ) {
-        listOf(bar1, bar2, bar3).forEach { fraction ->
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(fraction.coerceIn(0.2f, 1f))
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(color)
+    val bar2State = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "eqBars2")
+        transition.animateFloat(
+            initialValue = 0.85f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(560, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "b2"
+        )
+    } else {
+        rememberUpdatedState(0.55f)
+    }
+
+    val bar3State = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "eqBars3")
+        transition.animateFloat(
+            initialValue = 0.40f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(360, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "b3"
+        )
+    } else {
+        rememberUpdatedState(0.35f)
+    }
+
+    Canvas(modifier = modifier) {
+        val spacing = 2.5.dp.toPx()
+        val barWidth = ((size.width - spacing * 2f) / 3f).coerceAtLeast(1f)
+        val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+        val fractions = floatArrayOf(bar1State.value, bar2State.value, bar3State.value)
+        for (i in 0..2) {
+            val barH = (size.height * fractions[i].coerceIn(0.2f, 1f)).coerceAtLeast(1f)
+            val x = i * (barWidth + spacing)
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(x, size.height - barH),
+                size = Size(barWidth, barH),
+                cornerRadius = radius
             )
         }
     }
@@ -321,6 +385,7 @@ fun AlbumArtworkCard(
         ) {
             ArtworkImage(
                 artworkUri = album.albumArtUri,
+                artworkKey = "album_${album.id}_${album.songs.maxOfOrNull { it.customArtworkUpdatedAtMs } ?: 0L}",
                 contentDescription = album.title,
                 shape = RoundedCornerShape(12.dp),
                 seedTitle = album.title,
@@ -374,6 +439,7 @@ fun ArtistArtworkCard(
     ) {
         ArtworkImage(
             artworkUri = artist.artworkUri,
+            artworkKey = "artist_${artist.id}_${artist.songs.maxOfOrNull { it.customArtworkUpdatedAtMs } ?: 0L}",
             contentDescription = artist.name,
             shape = CircleShape,
             seedTitle = artist.name,
@@ -415,6 +481,7 @@ fun PlaylistCard(
     ) {
         ArtworkImage(
             artworkUri = playlist.coverArtUri,
+            artworkKey = "playlist_${playlist.id}_${playlist.songs.maxOfOrNull { it.customArtworkUpdatedAtMs } ?: 0L}",
             contentDescription = playlist.name,
             shape = RoundedCornerShape(12.dp),
             seedTitle = playlist.name,

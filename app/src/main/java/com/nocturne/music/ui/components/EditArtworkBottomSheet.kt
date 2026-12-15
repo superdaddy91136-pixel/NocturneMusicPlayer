@@ -1,15 +1,17 @@
 package com.nocturne.music.ui.components
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
-import android.provider.MediaStore
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -21,8 +23,10 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +61,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -65,6 +71,7 @@ import com.nocturne.music.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -235,71 +242,115 @@ fun CropImageScreen(
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var cropViewportPx by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
+    BackHandler(onBack = onCancel)
+
     LaunchedEffect(uri) {
-        withContext(Dispatchers.IO) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val source = ImageDecoder.createSource(context.contentResolver, uri)
-                bitmap = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    decoder.isMutableRequired = true
+        scale = 1f
+        offset = Offset.Zero
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val maxDecodeDim = 2048
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val source = ImageDecoder.createSource(context.contentResolver, uri)
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        val maxSide = maxOf(info.size.width, info.size.height)
+                        if (maxSide > maxDecodeDim) {
+                            val ratio = maxDecodeDim.toFloat() / maxSide
+                            decoder.setTargetSize(
+                                (info.size.width * ratio).roundToInt().coerceAtLeast(1),
+                                (info.size.height * ratio).roundToInt().coerceAtLeast(1)
+                            )
+                        }
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.isMutableRequired = true
+                    }
+                } else {
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use {
+                        BitmapFactory.decodeStream(it, null, boundsOpts)
+                    }
+                    var sampleSize = 1
+                    val maxSide = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+                    while (maxSide / sampleSize > maxDecodeDim) {
+                        sampleSize *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    context.contentResolver.openInputStream(uri)?.use {
+                        BitmapFactory.decodeStream(it, null, decodeOpts)
+                    }
                 }
-            } else {
-                @Suppress("DEPRECATION")
-                bitmap = MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
-            }
+            }.getOrNull()
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        if (bitmap != null) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        val loadedBitmap = bitmap
+        if (loadedBitmap != null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(Unit) {
+                    .pointerInput(loadedBitmap, cropViewportPx) {
                         detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 5f)
-                            offset = Offset(
-                                x = (offset.x + pan.x * scale),
-                                y = (offset.y + pan.y * scale)
-                            )
+                            val newScale = (scale * zoom).coerceIn(1f, 5f)
+                            scale = newScale
+                            val viewport = cropViewportPx.toFloat()
+                            if (viewport > 0f) {
+                                val baseScale = maxOf(
+                                    viewport / loadedBitmap.width.toFloat(),
+                                    viewport / loadedBitmap.height.toFloat()
+                                )
+                                val maxX = (((loadedBitmap.width * baseScale * newScale) - viewport) / 2f).coerceAtLeast(0f)
+                                val maxY = (((loadedBitmap.height * baseScale * newScale) - viewport) / 2f).coerceAtLeast(0f)
+                                offset = Offset(
+                                    x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                    y = (offset.y + pan.y).coerceIn(-maxY, maxY)
+                                )
+                            } else {
+                                offset += pan
+                            }
                         }
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Image(
-                    bitmap = bitmap!!.asImageBitmap(),
-                    contentDescription = null,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = offset.x,
-                            translationY = offset.y
-                        ),
-                    contentScale = ContentScale.Crop
-                )
-                
-                // Crop overlay overlay
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
                         .aspectRatio(1f)
-                        .background(Color.Black.copy(alpha = 0.5f))
+                        .clip(RoundedCornerShape(12.dp))
+                        .onSizeChanged { cropViewportPx = it.width }
                 ) {
+                    Image(
+                        bitmap = loadedBitmap.asImageBitmap(),
+                        contentDescription = "Artwork crop preview",
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y
+                            ),
+                        contentScale = ContentScale.Crop
+                    )
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(1.dp)
-                            .background(Color.Transparent)
+                            .border(1.5.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(12.dp))
                     )
                 }
             }
         }
-        
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -311,29 +362,39 @@ fun CropImageScreen(
                 Text("Cancel", color = Color.White)
             }
             Button(
+                enabled = loadedBitmap != null,
                 onClick = {
+                    val bmp = loadedBitmap ?: return@Button
+                    val capturedScale = scale
+                    val capturedOffset = offset
+                    val viewport = cropViewportPx.toFloat()
                     scope.launch(Dispatchers.IO) {
-                        if (bitmap != null) {
-                            val resultSize = minOf(bitmap!!.width, bitmap!!.height)
-                            val cropped = try {
-                                // simple center crop for now, actual implementation needs proper matrix math
-                                Bitmap.createBitmap(
-                                    bitmap!!,
-                                    (bitmap!!.width - resultSize) / 2,
-                                    (bitmap!!.height - resultSize) / 2,
-                                    resultSize,
-                                    resultSize
+                        val cropped = runCatching {
+                            if (viewport > 0f) {
+                                val baseScale = maxOf(
+                                    viewport / bmp.width.toFloat(),
+                                    viewport / bmp.height.toFloat()
                                 )
-                            } catch (e: Exception) {
-                                bitmap
+                                val totalScale = baseScale * capturedScale
+                                val rawSide = (viewport / totalScale).roundToInt().coerceIn(1, minOf(bmp.width, bmp.height))
+                                val rawLeft = (bmp.width / 2f + (-viewport / 2f - capturedOffset.x) / totalScale).roundToInt()
+                                val rawTop = (bmp.height / 2f + (-viewport / 2f - capturedOffset.y) / totalScale).roundToInt()
+                                val safeLeft = rawLeft.coerceIn(0, (bmp.width - rawSide).coerceAtLeast(0))
+                                val safeTop = rawTop.coerceIn(0, (bmp.height - rawSide).coerceAtLeast(0))
+                                Bitmap.createBitmap(bmp, safeLeft, safeTop, rawSide, rawSide)
+                            } else {
+                                val side = minOf(bmp.width, bmp.height)
+                                Bitmap.createBitmap(
+                                    bmp,
+                                    (bmp.width - side) / 2,
+                                    (bmp.height - side) / 2,
+                                    side,
+                                    side
+                                )
                             }
-                            withContext(Dispatchers.Main) {
-                                onCropped(cropped)
-                            }
-                        } else {
-                            withContext(Dispatchers.Main) {
-                                onCropped(null)
-                            }
+                        }.getOrDefault(bmp)
+                        withContext(Dispatchers.Main) {
+                            onCropped(cropped)
                         }
                     }
                 },

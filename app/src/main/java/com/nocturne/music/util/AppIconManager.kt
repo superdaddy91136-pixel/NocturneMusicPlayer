@@ -7,35 +7,41 @@ import com.nocturne.music.model.AppIconOption
 
 object AppIconManager {
 
-    fun setAppIcon(context: Context, iconOption: AppIconOption) {
-        try {
+    fun setAppIcon(context: Context, iconOption: AppIconOption): Boolean {
+        return try {
             val pm = context.packageManager
             val packageName = context.packageName
 
             val allAliases = AppIconOption.entries.mapNotNull { it.activityAliasName }
-            val targetAlias = iconOption.activityAliasName ?: return
+            val targetAlias = iconOption.activityAliasName ?: return false
 
-            // Enable target alias
             val targetComp = ComponentName(packageName, targetAlias)
-            pm.setComponentEnabledSetting(
-                targetComp,
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                PackageManager.DONT_KILL_APP
-            )
+            val currentTargetState = pm.getComponentEnabledSetting(targetComp)
+            val isTargetDefault = iconOption == AppIconOption.DEFAULT &&
+                currentTargetState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+            if (currentTargetState != PackageManager.COMPONENT_ENABLED_STATE_ENABLED && !isTargetDefault) {
+                pm.setComponentEnabledSetting(
+                    targetComp,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
 
-            // Disable all other aliases
             for (alias in allAliases) {
                 if (alias != targetAlias) {
                     val comp = ComponentName(packageName, alias)
-                    pm.setComponentEnabledSetting(
-                        comp,
-                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                        PackageManager.DONT_KILL_APP
-                    )
+                    if (pm.getComponentEnabledSetting(comp) != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                        pm.setComponentEnabledSetting(
+                            comp,
+                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                            PackageManager.DONT_KILL_APP
+                        )
+                    }
                 }
             }
+            true
         } catch (_: Exception) {
-            // Fail gracefully if component setting is not supported by device launcher
+            false
         }
     }
 }

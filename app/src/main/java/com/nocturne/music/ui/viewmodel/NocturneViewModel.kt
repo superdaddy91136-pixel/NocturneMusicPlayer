@@ -1,12 +1,14 @@
 package com.nocturne.music.ui.viewmodel
 
 import android.content.Context
+import android.content.IntentSender
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil.ImageLoader
 import com.nocturne.music.datastore.UserPreferencesRepository
 import com.nocturne.music.designsystem.ArtworkAtmosphere
+import com.nocturne.music.library.AudioFileWriteResult
 import com.nocturne.music.library.LibraryRepository
 import com.nocturne.music.lyrics.LyricsRepository
 import com.nocturne.music.model.Album
@@ -17,22 +19,28 @@ import com.nocturne.music.model.DynamicBackgroundStyle
 import com.nocturne.music.model.EqualizerState
 import com.nocturne.music.model.Genre
 import com.nocturne.music.model.ListeningHistoryEntry
+import com.nocturne.music.model.ListeningStats
 import com.nocturne.music.model.LyricsDocument
 import com.nocturne.music.model.LyricsFontSize
 import com.nocturne.music.model.LyricsSource
 import com.nocturne.music.model.MusicFolder
 import com.nocturne.music.model.PlaybackUiState
 import com.nocturne.music.model.Playlist
+import com.nocturne.music.model.QuickPickItem
 import com.nocturne.music.model.RepeatModeState
 import com.nocturne.music.model.SearchResults
+import com.nocturne.music.model.SmartPlaylist
 import com.nocturne.music.model.Song
 import com.nocturne.music.model.SongSortOption
 import com.nocturne.music.model.SortDirection
+import com.nocturne.music.model.StatsPeriod
 import com.nocturne.music.model.UserSettings
 import com.nocturne.music.playback.PlaybackController
 import com.nocturne.music.library.BackupManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import coil.imageLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,6 +53,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -60,6 +69,7 @@ class NocturneViewModel @Inject constructor(
 ) : ViewModel() {
 
     val playbackState: StateFlow<PlaybackUiState> = playbackController.playbackState
+    val playbackPositionMs: StateFlow<Long> = playbackController.positionMs
 
     val userSettings: StateFlow<UserSettings> = preferencesRepository.userSettingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettings())
@@ -79,6 +89,9 @@ class NocturneViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val playlists: StateFlow<List<Playlist>> = libraryRepository.playlistsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val smartPlaylists: StateFlow<List<SmartPlaylist>> = libraryRepository.smartPlaylistsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val genres: StateFlow<List<Genre>> = libraryRepository.genresFlow
@@ -105,6 +118,9 @@ class NocturneViewModel @Inject constructor(
     val recentlyPlayed: StateFlow<List<Song>> = libraryRepository.recentlyPlayedSongsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val recentQuickPicks: StateFlow<List<QuickPickItem>> = libraryRepository.recentQuickPicksFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val recentlyAdded: StateFlow<List<Song>> = libraryRepository.recentlyAddedSongsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -113,6 +129,20 @@ class NocturneViewModel @Inject constructor(
 
     val listeningHistory: StateFlow<List<ListeningHistoryEntry>> = libraryRepository.listeningHistoryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedStatsPeriod = MutableStateFlow(StatsPeriod.THIS_WEEK)
+    val selectedStatsPeriod: StateFlow<StatsPeriod> = _selectedStatsPeriod.asStateFlow()
+
+    val listeningStats: StateFlow<ListeningStats> = combine(
+        libraryRepository.fullListeningHistoryFlow,
+        _selectedStatsPeriod
+    ) { history, period ->
+        LibraryRepository.computeListeningStats(history, period)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        ListeningStats(period = StatsPeriod.THIS_WEEK)
+    )
 
     val searchHistory: StateFlow<List<String>> = libraryRepository.searchHistoryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -141,38 +171,70 @@ class NocturneViewModel @Inject constructor(
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     val searchResults: StateFlow<SearchResults> = combine(
-        _searchQuery.debounce(120L),
-        songs,
-        albums,
-        artists,
-        playlists
-    ) { query, allSongs, allAlbums, allArtists, allPlaylists ->
+        combine(
+            _searchQuery.debounce(120L),
+            songs,
+            albums,
+            artists,
+            playlists
+        ) { query, allSongs, allAlbums, allArtists, allPlaylists ->
+            SearchInputs(query, allSongs, allAlbums, allArtists, allPlaylists)
+        },
+        genres
+    ) { inputs, allGenres ->
         libraryRepository.searchLibrary(
-            query = query,
-            songs = allSongs,
-            albums = allAlbums,
-            artists = allArtists,
-            playlists = allPlaylists,
-            genres = genres.value
+            query = inputs.query,
+            songs = inputs.songs,
+            albums = inputs.albums,
+            artists = inputs.artists,
+            playlists = inputs.playlists,
+            genres = allGenres
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SearchResults())
+
+    private data class SearchInputs(
+        val query: String,
+        val songs: List<Song>,
+        val albums: List<Album>,
+        val artists: List<Artist>,
+        val playlists: List<Playlist>
+    )
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    private val _pendingWritePermissionSender = MutableStateFlow<IntentSender?>(null)
+    val pendingWritePermissionSender: StateFlow<IntentSender?> = _pendingWritePermissionSender.asStateFlow()
+
+    private var pendingWriteRetryAction: (suspend () -> Unit)? = null
+
     init {
         observeCurrentTrackChanges()
         observeUserSettingsForAppIcon()
+        observePlaybackErrors()
+    }
+
+    private fun observePlaybackErrors() {
+        viewModelScope.launch {
+            playbackController.playbackError.collectLatest { err ->
+                if (err != null) {
+                    postStatusMessage(err)
+                    playbackController.clearPlaybackError()
+                }
+            }
+        }
     }
 
     private fun observeUserSettingsForAppIcon() {
         viewModelScope.launch {
-            userSettings
+            preferencesRepository.userSettingsFlow
                 .map { it.selectedAppIconId }
                 .distinctUntilChanged()
                 .collectLatest { iconId ->
                     val option = com.nocturne.music.model.AppIconOption.fromId(iconId)
-                    com.nocturne.music.util.AppIconManager.setAppIcon(appContext, option)
+                    withContext(Dispatchers.IO) {
+                        com.nocturne.music.util.AppIconManager.setAppIcon(appContext, option)
+                    }
                 }
         }
     }
@@ -181,18 +243,31 @@ class NocturneViewModel @Inject constructor(
         viewModelScope.launch {
             playbackState
                 .map { it.currentSong }
-                .distinctUntilChanged { old, new -> old?.id == new?.id && old?.albumArtUri == new?.albumArtUri && old?.customArtworkUpdatedAtMs == new?.customArtworkUpdatedAtMs }
+                .distinctUntilChanged { old, new ->
+                    old?.id == new?.id &&
+                        old?.albumArtUri == new?.albumArtUri &&
+                        old?.customArtworkUpdatedAtMs == new?.customArtworkUpdatedAtMs
+                }
                 .collectLatest { song ->
-                    viewModelScope.launch {
-                        _currentSongColor.value = isolatedArtworkColorExtractor.getArtworkColor(song)
-                    }
-                    _currentLyrics.value = if (song == null) {
-                        LyricsDocument(songId = -1L, isSynced = false, hasWordSync = false, source = LyricsSource.NONE)
+                    val themePair = isolatedArtworkColorExtractor.getArtworkTheme(song)
+                    _currentSongColor.value = themePair.first
+                    _artworkAtmosphere.value = themePair.second
+
+                    if (song == null) {
+                        _currentLyrics.value = LyricsDocument(
+                            songId = -1L,
+                            isSynced = false,
+                            hasWordSync = false,
+                            source = LyricsSource.NONE
+                        )
+                        _isLoadingLyrics.value = false
                     } else {
                         _isLoadingLyrics.value = true
-                        val doc = lyricsRepository.loadLyricsForSong(song)
-                        _isLoadingLyrics.value = false
-                        doc
+                        try {
+                            _currentLyrics.value = lyricsRepository.loadLyricsForSong(song)
+                        } finally {
+                            _isLoadingLyrics.value = false
+                        }
                     }
                 }
         }
@@ -200,17 +275,21 @@ class NocturneViewModel @Inject constructor(
 
     fun scanMediaLibrary() {
         viewModelScope.launch {
+            var scanSucceeded = false
             try {
                 val count = libraryRepository.refreshLibraryFromMediaStore()
                 playbackController.restorePreviousSessionIfNeeded()
+                scanSucceeded = true
                 if (count > 0) {
                     postStatusMessage("Indexed $count audio tracks")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 e.printStackTrace()
                 postStatusMessage("Error scanning library")
             } finally {
-                if (!userSettings.value.hasCompletedInitialScan) {
+                if (scanSucceeded && !userSettings.value.hasCompletedInitialScan) {
                     preferencesRepository.setHasCompletedInitialScan(true)
                 }
             }
@@ -222,6 +301,53 @@ class NocturneViewModel @Inject constructor(
     }
 
     // Playback Controls
+    fun playExternalUri(uri: Uri) {
+        viewModelScope.launch {
+            val uriStr = uri.toString()
+            val matched = songs.value.firstOrNull { it.contentUri == uriStr || it.filePath == uri.path }
+            if (matched != null) {
+                playSong(matched)
+                return@launch
+            }
+            val transient = withContext(Dispatchers.IO) {
+                var title = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Audio Track"
+                var artist = "External Audio"
+                var album = "External"
+                var durationMs = 0L
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(appContext, uri)
+                    retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
+                        ?.takeIf { it.isNotBlank() }?.let { title = it }
+                    retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        ?.takeIf { it.isNotBlank() }?.let { artist = it }
+                    retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                        ?.takeIf { it.isNotBlank() }?.let { album = it }
+                    durationMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: 0L
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { retriever.release() }
+                }
+                Song(
+                    id = -kotlin.math.abs(uriStr.hashCode().toLong()).coerceAtMost(-1L),
+                    title = title,
+                    artist = artist,
+                    artistId = -1L,
+                    album = album,
+                    albumId = -1L,
+                    durationMs = durationMs,
+                    filePath = uri.path.orEmpty(),
+                    folderPath = "",
+                    folderName = "External",
+                    contentUri = uriStr,
+                    albumArtUri = uriStr
+                )
+            }
+            playbackController.playSongs(listOf(transient), 0, shuffle = false)
+        }
+    }
+
     fun playSongs(songList: List<Song>, startIndex: Int = 0, shuffle: Boolean = false) {
         playbackController.playSongs(songList, startIndex, shuffle)
     }
@@ -257,6 +383,32 @@ class NocturneViewModel @Inject constructor(
     fun addToQueue(song: Song) {
         playbackController.addToQueue(song)
         postStatusMessage("Added to queue: ${song.title}")
+    }
+
+    fun playSongsNext(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        playbackController.playAllNext(songs)
+        postStatusMessage("Queued ${songs.size} tracks next")
+    }
+
+    fun addSongsToQueue(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        playbackController.addAllToQueue(songs)
+        postStatusMessage("Added ${songs.size} tracks to queue")
+    }
+
+    fun toggleAbLoopPoint() {
+        val status = playbackController.toggleAbLoopPoint()
+        postStatusMessage(status)
+    }
+
+    fun clearAbLoop() {
+        playbackController.clearAbLoop()
+        postStatusMessage("A–B loop cleared")
+    }
+
+    fun setStatsPeriod(period: StatsPeriod) {
+        _selectedStatsPeriod.value = period
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) = playbackController.moveQueueItem(fromIndex, toIndex)
@@ -309,36 +461,85 @@ class NocturneViewModel @Inject constructor(
         artist: String,
         album: String,
         genre: String,
-        year: Int?
+        year: Int?,
+        writeToFile: Boolean = false
     ) {
         viewModelScope.launch {
-            libraryRepository.updateSongMetadata(songId, title, artist, album, genre, year)
-            postStatusMessage("Metadata updated")
+            when (val res = libraryRepository.updateSongMetadata(songId, title, artist, album, genre, year, writeToFile)) {
+                is AudioFileWriteResult.Success -> {
+                    postStatusMessage(if (writeToFile) "Metadata updated & written to audio file" else "Metadata updated")
+                }
+                is AudioFileWriteResult.RequiresWritePermission -> {
+                    pendingWriteRetryAction = {
+                        updateSongMetadata(songId, title, artist, album, genre, year, writeToFile = true)
+                    }
+                    _pendingWritePermissionSender.value = res.intentSender
+                    postStatusMessage("Metadata saved in app — approve permission to write file tags")
+                }
+                is AudioFileWriteResult.Failure -> {
+                    postStatusMessage("Saved in app only: ${res.reason}")
+                }
+            }
         }
     }
 
     fun updateCustomArtwork(song: Song, bitmap: android.graphics.Bitmap, embedInFile: Boolean, applyToAlbum: Boolean) {
         viewModelScope.launch {
             val appSidePath = artworkManager.saveCroppedArtworkToAppStorage(song.id, bitmap)
-            
+
             val targetSongs = if (applyToAlbum) {
                 albums.value.find { it.id == song.albumId }?.songs ?: listOf(song)
             } else {
                 listOf(song)
             }
-            
+
+            var writeFailed = false
+            var pendingSender: IntentSender? = null
             targetSongs.forEach { targetSong ->
                 libraryRepository.setCustomArtwork(targetSong.id, appSidePath)
                 if (embedInFile) {
-                    val res = artworkManager.writeArtworkToAudioFile(targetSong.filePath, bitmap)
-                    if (res.isFailure) {
-                        postStatusMessage("Couldn't write to file, saved in app only")
+                    when (val res = artworkManager.writeArtworkToAudioFile(targetSong.filePath, targetSong.contentUri, bitmap)) {
+                        is AudioFileWriteResult.Success -> Unit
+                        is AudioFileWriteResult.RequiresWritePermission -> {
+                            if (pendingSender == null) pendingSender = res.intentSender
+                        }
+                        is AudioFileWriteResult.Failure -> {
+                            writeFailed = true
+                        }
                     }
                 }
             }
-            
-            clearArtworkCache()
-            if (!embedInFile) postStatusMessage("Artwork updated")
+
+            clearArtworkCacheInternal()
+            val sender = pendingSender
+            if (sender != null) {
+                pendingWriteRetryAction = {
+                    var failed = false
+                    targetSongs.forEach { targetSong ->
+                        val res = artworkManager.writeArtworkToAudioFile(targetSong.filePath, targetSong.contentUri, bitmap)
+                        if (res !is AudioFileWriteResult.Success) failed = true
+                    }
+                    clearArtworkCacheInternal()
+                    postStatusMessage(if (failed) "Couldn't write all files, saved in app" else "Artwork embedded into file")
+                }
+                _pendingWritePermissionSender.value = sender
+                postStatusMessage("Saved in app — approve permission to embed artwork")
+            } else {
+                postStatusMessage(
+                    if (writeFailed) "Couldn't write to file, saved in app only" else "Artwork updated"
+                )
+            }
+        }
+    }
+
+    fun onWritePermissionResult(granted: Boolean) {
+        _pendingWritePermissionSender.value = null
+        val retry = pendingWriteRetryAction
+        pendingWriteRetryAction = null
+        if (granted && retry != null) {
+            viewModelScope.launch { retry() }
+        } else if (!granted && retry != null) {
+            postStatusMessage("Write permission declined — kept changes inside Nocturne only")
         }
     }
 
@@ -351,8 +552,9 @@ class NocturneViewModel @Inject constructor(
             }
             targetSongs.forEach { targetSong ->
                 libraryRepository.removeCustomArtwork(targetSong.id)
+                artworkManager.deleteSavedArtworkFilesForSong(targetSong.id)
             }
-            clearArtworkCache()
+            clearArtworkCacheInternal()
             postStatusMessage("Custom artwork removed")
         }
     }
@@ -383,6 +585,32 @@ class NocturneViewModel @Inject constructor(
         viewModelScope.launch {
             libraryRepository.addSongToPlaylist(playlist.id, song.id)
             postStatusMessage("Added to ${playlist.name}")
+        }
+    }
+
+    fun addSongsToPlaylist(playlist: Playlist, selectedSongs: List<Song>) {
+        if (selectedSongs.isEmpty()) return
+        viewModelScope.launch {
+            val added = libraryRepository.addSongsToPlaylist(playlist.id, selectedSongs.map { it.id })
+            postStatusMessage("Added $added tracks to ${playlist.name}")
+        }
+    }
+
+    fun markSongsFavorite(selectedSongs: List<Song>) {
+        if (selectedSongs.isEmpty()) return
+        viewModelScope.launch {
+            libraryRepository.markSongsFavorite(selectedSongs.map { it.id })
+            selectedSongs.forEach { playbackController.refreshCurrentSongFavoriteState(it.id, true) }
+            postStatusMessage("Marked ${selectedSongs.size} tracks as favorite")
+        }
+    }
+
+    fun exportLyricsToUri(targetUri: Uri) {
+        val song = playbackState.value.currentSong ?: return
+        val doc = currentLyrics.value
+        viewModelScope.launch {
+            val ok = lyricsRepository.exportLrcToUri(song, doc, targetUri)
+            postStatusMessage(if (ok) "Exported .LRC for ${song.title}" else "Failed to export .LRC file")
         }
     }
 
@@ -420,10 +648,15 @@ class NocturneViewModel @Inject constructor(
         val song = playbackState.value.currentSong ?: return
         viewModelScope.launch {
             _isLoadingLyrics.value = true
-            val doc = lyricsRepository.importLrcFromUri(song.id, uri)
-            _currentLyrics.value = doc
-            _isLoadingLyrics.value = false
-            postStatusMessage(if (doc.lines.isNotEmpty()) "Imported .LRC lyrics" else "Could not parse LRC file")
+            try {
+                val doc = lyricsRepository.importLrcFromUri(song.id, uri)
+                if (playbackState.value.currentSong?.id == song.id) {
+                    _currentLyrics.value = doc
+                    postStatusMessage(if (doc.lines.isNotEmpty()) "Imported .LRC lyrics" else "Could not parse LRC file")
+                }
+            } finally {
+                _isLoadingLyrics.value = false
+            }
         }
     }
 
@@ -431,10 +664,15 @@ class NocturneViewModel @Inject constructor(
         val song = playbackState.value.currentSong ?: return
         viewModelScope.launch {
             _isLoadingLyrics.value = true
-            val doc = lyricsRepository.saveManualLyricsText(song.id, rawLrcText)
-            _currentLyrics.value = doc
-            _isLoadingLyrics.value = false
-            postStatusMessage("Saved lyrics for ${song.title}")
+            try {
+                val doc = lyricsRepository.saveManualLyricsText(song.id, rawLrcText)
+                if (playbackState.value.currentSong?.id == song.id) {
+                    _currentLyrics.value = doc
+                    postStatusMessage("Saved lyrics for ${song.title}")
+                }
+            } finally {
+                _isLoadingLyrics.value = false
+            }
         }
     }
 
@@ -442,13 +680,18 @@ class NocturneViewModel @Inject constructor(
         val song = playbackState.value.currentSong ?: return
         viewModelScope.launch {
             _isLoadingLyrics.value = true
-            val doc = lyricsRepository.fetchOnlineLyricsAndCache(song)
-            _currentLyrics.value = doc
-            _isLoadingLyrics.value = false
-            if (doc.source == LyricsSource.NONE) {
-                postStatusMessage("No online lyrics found or device is offline")
-            } else {
-                postStatusMessage("Cached lyrics for offline playback")
+            try {
+                val doc = lyricsRepository.fetchOnlineLyricsAndCache(song)
+                if (playbackState.value.currentSong?.id == song.id) {
+                    _currentLyrics.value = doc
+                    if (doc.source == LyricsSource.NONE) {
+                        postStatusMessage("No online lyrics found or device is offline")
+                    } else {
+                        postStatusMessage("Cached lyrics for offline playback")
+                    }
+                }
+            } finally {
+                _isLoadingLyrics.value = false
             }
         }
     }
@@ -457,7 +700,9 @@ class NocturneViewModel @Inject constructor(
         val song = playbackState.value.currentSong ?: return
         viewModelScope.launch {
             lyricsRepository.adjustLyricsOffset(song.id, deltaMs)?.let { updated ->
-                _currentLyrics.value = updated
+                if (playbackState.value.currentSong?.id == song.id) {
+                    _currentLyrics.value = updated
+                }
             }
         }
     }
@@ -503,9 +748,15 @@ class NocturneViewModel @Inject constructor(
 
     fun setAppIcon(iconOption: com.nocturne.music.model.AppIconOption) {
         viewModelScope.launch {
-            preferencesRepository.setSelectedAppIcon(iconOption.id)
-            com.nocturne.music.util.AppIconManager.setAppIcon(appContext, iconOption)
-            postStatusMessage("App icon set to ${iconOption.title}")
+            val applied = withContext(Dispatchers.IO) {
+                com.nocturne.music.util.AppIconManager.setAppIcon(appContext, iconOption)
+            }
+            if (applied) {
+                preferencesRepository.setSelectedAppIcon(iconOption.id)
+                postStatusMessage("App icon set to ${iconOption.title}")
+            } else {
+                postStatusMessage("App icon change is not supported on this launcher")
+            }
         }
     }
 
@@ -514,27 +765,33 @@ class NocturneViewModel @Inject constructor(
             try {
                 postStatusMessage("Preparing backup...")
                 val json = backupManager.createBackupJson()
-                
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                    val contentValues = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, "Nocturne_Backup_${System.currentTimeMillis()}.json")
-                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json")
-                    }
-                    val uri = appContext.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                    if (uri != null) {
-                        appContext.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(json.toByteArray())
+                val exported = withContext(Dispatchers.IO) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        val contentValues = android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.Downloads.DISPLAY_NAME, "Nocturne_Backup_${System.currentTimeMillis()}.json")
+                            put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json")
                         }
-                        postStatusMessage("Exported backup to Downloads folder")
+                        val uri = appContext.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                        if (uri != null) {
+                            appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(json.toByteArray())
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     } else {
-                        postStatusMessage("Failed to export backup")
+                        val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+                        downloadsDir.mkdirs()
+                        val file = java.io.File(downloadsDir, "Nocturne_Backup_${System.currentTimeMillis()}.json")
+                        file.writeText(json)
+                        true
                     }
-                } else {
-                    val file = java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Nocturne_Backup_${System.currentTimeMillis()}.json")
-                    file.writeText(json)
-                    postStatusMessage("Exported backup to Downloads folder")
                 }
-            } catch (e: Exception) {
+                postStatusMessage(if (exported) "Exported backup to Downloads folder" else "Failed to export backup")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
                 postStatusMessage("Error during export")
             }
         }
@@ -666,15 +923,28 @@ class NocturneViewModel @Inject constructor(
     fun clearLyricsCache() {
         viewModelScope.launch {
             lyricsRepository.clearAllCachedLyrics()
+            _currentLyrics.value = LyricsDocument(
+                songId = playbackState.value.currentSong?.id ?: -1L,
+                isSynced = false,
+                hasWordSync = false,
+                source = LyricsSource.NONE
+            )
             postStatusMessage("Cleared offline lyrics cache")
         }
     }
 
-    fun clearArtworkCache() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val loader = ImageLoader(appContext)
+    private suspend fun clearArtworkCacheInternal() {
+        withContext(Dispatchers.IO) {
+            val loader = appContext.imageLoader
             loader.memoryCache?.clear()
             loader.diskCache?.clear()
+            isolatedArtworkColorExtractor.clearCache()
+        }
+    }
+
+    fun clearArtworkCache() {
+        viewModelScope.launch {
+            clearArtworkCacheInternal()
             postStatusMessage("Cleared artwork memory and disk cache")
         }
     }

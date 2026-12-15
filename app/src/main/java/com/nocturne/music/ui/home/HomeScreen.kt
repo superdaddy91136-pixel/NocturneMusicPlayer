@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Refresh
@@ -51,6 +52,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -62,6 +66,7 @@ import com.nocturne.music.designsystem.liquidGlassPanel
 import com.nocturne.music.designsystem.matteSurface
 import com.nocturne.music.model.Artist
 import com.nocturne.music.model.Genre
+import com.nocturne.music.model.QuickPickItem
 import com.nocturne.music.model.Song
 import com.nocturne.music.model.UserSettings
 import com.nocturne.music.ui.components.ArtistArtworkCard
@@ -72,6 +77,7 @@ import com.nocturne.music.ui.components.SectionHeader
 fun HomeScreen(
     allSongs: List<Song>,
     recentlyPlayed: List<Song>,
+    recentQuickPicks: List<QuickPickItem>,
     recentlyAdded: List<Song>,
     mostPlayed: List<Song>,
     favoriteSongs: List<Song>,
@@ -83,6 +89,7 @@ fun HomeScreen(
     isScanning: Boolean,
     userSettings: UserSettings,
     onPlaySongs: (List<Song>, Int, Boolean) -> Unit,
+    onOpenAlbum: (Long) -> Unit,
     onOpenArtist: (Long) -> Unit,
     onToggleSongFavorite: (Song) -> Unit,
     onOpenTrackContext: (Song) -> Unit,
@@ -106,9 +113,22 @@ fun HomeScreen(
         genres.filter { it.songCount >= 4 }
     }
 
+    val quickPickRows = remember(recentQuickPicks) {
+        recentQuickPicks.take(8).chunked(2)
+    }
+
+    val topMostPlayed = remember(mostPlayed) {
+        mostPlayed.take(15)
+    }
+
+    val topRecentlyAdded = remember(recentlyAdded) {
+        recentlyAdded.take(15)
+    }
+
     val topArtists = remember(artists, mostPlayed) {
+        val playCountByArtist = mostPlayed.groupingBy { it.artistId }.eachCount()
         artists.sortedByDescending { artist ->
-            mostPlayed.count { it.artistId == artist.id } * 10 + artist.songCount
+            (playCountByArtist[artist.id] ?: 0) * 10 + artist.songCount
         }.take(15)
     }
 
@@ -192,32 +212,44 @@ fun HomeScreen(
         }
 
         // 2. Recently Played Grid (4 rows x 2 columns = 8 cards) - Header text removed completely
-        if (recentlyPlayed.isNotEmpty()) {
+        if (quickPickRows.isNotEmpty()) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
-            val quickPicks = recentlyPlayed.take(8)
-            val rows = quickPicks.chunked(2)
-            items(rows.size) { rowIndex ->
-                val rowSongs = rows[rowIndex]
+            items(
+                items = quickPickRows,
+                key = { row -> row.joinToString("_") { it.key } }
+            ) { rowItems ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    rowSongs.forEach { song ->
-                        val isCurrent = currentSong?.id == song.id
+                    rowItems.forEach { item ->
+                        val isCurrent = when (item) {
+                            is QuickPickItem.AlbumItem -> currentSong?.albumId == item.album.id
+                            is QuickPickItem.SongItem -> currentSong?.id == item.song.id
+                        }
                         QuickPickCard(
-                            song = song,
-                            isCurrentSong = isCurrent,
+                            item = item,
+                            isCurrent = isCurrent,
                             isPlaying = isPlaying,
                             onClick = {
-                                val globalIdx = recentlyPlayed.indexOf(song)
-                                onPlaySongs(recentlyPlayed, globalIdx.coerceAtLeast(0), false)
+                                when (item) {
+                                    is QuickPickItem.AlbumItem -> onOpenAlbum(item.album.id)
+                                    is QuickPickItem.SongItem -> {
+                                        val globalIdx = recentlyPlayed.indexOf(item.song)
+                                        if (globalIdx >= 0) {
+                                            onPlaySongs(recentlyPlayed, globalIdx, false)
+                                        } else {
+                                            onPlaySongs(listOf(item.song), 0, false)
+                                        }
+                                    }
+                                }
                             },
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    if (rowSongs.size == 1) {
+                    if (rowItems.size == 1) {
                         Spacer(modifier = Modifier.weight(1f))
                     }
                 }
@@ -245,14 +277,14 @@ fun HomeScreen(
         }
 
         // 4. "Most Played" (Horizontally scrolling square cards)
-        if (mostPlayed.isNotEmpty()) {
+        if (topMostPlayed.isNotEmpty()) {
             item {
                 SectionHeader(title = "Most Played")
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    itemsIndexed(mostPlayed.take(15), key = { _, s -> "most_${s.id}" }) { idx, song ->
+                    itemsIndexed(topMostPlayed, key = { _, s -> "most_${s.id}" }) { idx, song ->
                         TrackArtworkSquareCard(
                             song = song,
                             onClick = { onPlaySongs(mostPlayed, idx, false) }
@@ -264,14 +296,14 @@ fun HomeScreen(
         }
 
         // 5. "Recently Added" (Horizontally scrolling square cards)
-        if (recentlyAdded.isNotEmpty()) {
+        if (topRecentlyAdded.isNotEmpty()) {
             item {
                 SectionHeader(title = "Recently Added")
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    itemsIndexed(recentlyAdded.take(15), key = { _, s -> "added_${s.id}" }) { idx, song ->
+                    itemsIndexed(topRecentlyAdded, key = { _, s -> "added_${s.id}" }) { idx, song ->
                         TrackArtworkSquareCard(
                             song = song,
                             onClick = { onPlaySongs(recentlyAdded, idx, false) }
@@ -328,9 +360,8 @@ private fun CompactEqualizerBars(
     isPlaying: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "compact_equalizer_bars")
-
-    val bar1Fraction by if (isPlaying) {
+    val bar1State = if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "compact_eq_1")
         infiniteTransition.animateFloat(
             initialValue = 0.25f,
             targetValue = 0.95f,
@@ -344,7 +375,8 @@ private fun CompactEqualizerBars(
         rememberUpdatedState(0.35f)
     }
 
-    val bar2Fraction by if (isPlaying) {
+    val bar2State = if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "compact_eq_2")
         infiniteTransition.animateFloat(
             initialValue = 0.90f,
             targetValue = 0.30f,
@@ -358,7 +390,8 @@ private fun CompactEqualizerBars(
         rememberUpdatedState(0.65f)
     }
 
-    val bar3Fraction by if (isPlaying) {
+    val bar3State = if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "compact_eq_3")
         infiniteTransition.animateFloat(
             initialValue = 0.35f,
             targetValue = 0.85f,
@@ -372,25 +405,28 @@ private fun CompactEqualizerBars(
         rememberUpdatedState(0.45f)
     }
 
-    val gradient = Brush.verticalGradient(
-        colors = listOf(
-            NocturnePalette.LiquidCyan,
-            NocturnePalette.EmeraldGlow
+    val gradient = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                NocturnePalette.LiquidCyan,
+                NocturnePalette.EmeraldGlow
+            )
         )
-    )
+    }
 
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.Bottom
-    ) {
-        listOf(bar1Fraction, bar2Fraction, bar3Fraction).forEach { fraction ->
-            Box(
-                modifier = Modifier
-                    .width(2.5.dp)
-                    .fillMaxHeight(fraction)
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(gradient)
+    Canvas(modifier = modifier.width(11.5.dp)) {
+        val barW = 2.5.dp.toPx()
+        val gap = 2.dp.toPx()
+        val radius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+        val fractions = floatArrayOf(bar1State.value, bar2State.value, bar3State.value)
+        for (i in 0..2) {
+            val barH = (size.height * fractions[i]).coerceAtLeast(1f)
+            val x = i * (barW + gap)
+            drawRoundRect(
+                brush = gradient,
+                topLeft = Offset(x, size.height - barH),
+                size = Size(barW, barH),
+                cornerRadius = radius
             )
         }
     }
@@ -398,12 +434,31 @@ private fun CompactEqualizerBars(
 
 @Composable
 private fun QuickPickCard(
-    song: Song,
-    isCurrentSong: Boolean,
+    item: QuickPickItem,
+    isCurrent: Boolean,
     isPlaying: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val artworkUri: String?
+    val artworkKey: String
+    val seedTitle: String
+    val contentDesc: String
+    when (item) {
+        is QuickPickItem.AlbumItem -> {
+            artworkUri = item.lastPlayedSong.albumArtUri ?: item.album.albumArtUri
+            artworkKey = "${item.lastPlayedSong.id}_${item.lastPlayedSong.customArtworkUpdatedAtMs}"
+            seedTitle = item.album.title
+            contentDesc = item.album.title
+        }
+        is QuickPickItem.SongItem -> {
+            artworkUri = item.song.albumArtUri
+            artworkKey = "${item.song.id}_${item.song.customArtworkUpdatedAtMs}"
+            seedTitle = item.song.album
+            contentDesc = item.song.title
+        }
+    }
+
     Box(
         modifier = modifier
             .height(64.dp)
@@ -416,28 +471,64 @@ private fun QuickPickCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             ArtworkImage(
-                artworkUri = song.albumArtUri,
-                artworkKey = "${song.id}_${song.customArtworkUpdatedAtMs}",
-                contentDescription = song.title,
+                artworkUri = artworkUri,
+                artworkKey = artworkKey,
+                contentDescription = contentDesc,
                 shape = RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp),
-                seedTitle = song.album,
+                seedTitle = seedTitle,
                 iconSize = 24.dp,
                 modifier = Modifier.size(64.dp)
             )
             Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = song.title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = if (isCurrentSong) NocturnePalette.EmeraldGlow else NocturnePalette.TextPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = if (isCurrentSong) 26.dp else 12.dp)
-            )
+            when (item) {
+                is QuickPickItem.AlbumItem -> {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = if (isCurrent) 26.dp else 12.dp)
+                    ) {
+                        Text(
+                            text = item.album.title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isCurrent) NocturnePalette.EmeraldGlow else NocturnePalette.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.Album,
+                                contentDescription = null,
+                                tint = NocturnePalette.TextMuted,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = item.lastPlayedSong.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NocturnePalette.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                is QuickPickItem.SongItem -> {
+                    Text(
+                        text = item.song.title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isCurrent) NocturnePalette.EmeraldGlow else NocturnePalette.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = if (isCurrent) 26.dp else 12.dp)
+                    )
+                }
+            }
         }
 
-        if (isCurrentSong) {
+        if (isCurrent) {
             CompactEqualizerBars(
                 isPlaying = isPlaying,
                 modifier = Modifier

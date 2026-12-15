@@ -135,8 +135,13 @@ data class PlaybackUiState(
     val sleepTimer: SleepTimerState = SleepTimerState(),
     val equalizerState: EqualizerState = EqualizerState(),
     val audioSessionId: Int = 0,
-    val isCrossfading: Boolean = false
+    val isCrossfading: Boolean = false,
+    val abLoopStartMs: Long? = null,
+    val abLoopEndMs: Long? = null
 ) {
+    val isAbLoopActive: Boolean
+        get() = abLoopStartMs != null && abLoopEndMs != null && abLoopEndMs > abLoopStartMs
+
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 

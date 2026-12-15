@@ -81,6 +81,7 @@ class LrcParserTest {
     @Test
     fun `fallback cleanly to unsynchronized plain text when no timestamps exist`() {
         val raw = """
+            [offset:300]
             Static verse line one
             Static verse line two
         """.trimIndent()
@@ -88,6 +89,20 @@ class LrcParserTest {
         val doc = LrcParser.parse(7L, raw, LyricsSource.EMBEDDED)
         assertFalse(doc.isSynced)
         assertEquals(2, doc.lines.size)
+        assertEquals("Static verse line one", doc.lines[0].text)
         assertNotNull(doc.lines[0].text)
+    }
+
+    @Test
+    fun `preserve leading text before first enhanced word tag`() {
+        val raw = "[00:12.00]Hello <00:12.40>world"
+        val doc = LrcParser.parse(8L, raw, LyricsSource.LOCAL_LRC)
+        assertTrue(doc.isSynced)
+        assertTrue(doc.hasWordSync)
+        assertEquals("Hello world", doc.lines[0].text)
+        assertEquals(2, doc.lines[0].words.size)
+        assertEquals("Hello ", doc.lines[0].words[0].text)
+        assertEquals(12_000L, doc.lines[0].words[0].startTimeMs)
+        assertEquals(12_400L, doc.lines[0].words[0].endTimeMs)
     }
 }

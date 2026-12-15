@@ -10,6 +10,7 @@ import com.nocturne.music.model.LyricsDocument
 import com.nocturne.music.model.LyricsSource
 import com.nocturne.music.model.Song
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -38,24 +39,26 @@ class LyricsRepository @Inject constructor(
         forceRefresh: Boolean = false
     ): LyricsDocument = withContext(Dispatchers.IO) {
         val settings = preferencesRepository.userSettingsFlow.first()
+        val existingCached = musicDao.getCachedLyrics(song.id)
+        val preservedUserOffsetMs = existingCached?.offsetMs ?: 0L
 
-        // 1. Check Room offline cache first unless forceRefresh is requested
-        if (!forceRefresh) {
-            val cached = musicDao.getCachedLyrics(song.id)
-            if (cached != null && cached.rawContent.isNotBlank()) {
-                val source = runCatching { LyricsSource.valueOf(cached.sourceName) }
-                    .getOrDefault(LyricsSource.LOCAL_LRC)
+        if (!forceRefresh && existingCached != null && existingCached.rawContent.isNotBlank()) {
+            val source = runCatching { LyricsSource.valueOf(existingCached.sourceName) }
+                .getOrDefault(LyricsSource.LOCAL_LRC)
+            val isStaleLocalPreference =
+                (settings.preferEmbeddedLyrics && source == LyricsSource.LOCAL_LRC) ||
+                    (!settings.preferEmbeddedLyrics && source == LyricsSource.EMBEDDED)
+            if (!isStaleLocalPreference) {
                 return@withContext LrcParser.parse(
                     songId = song.id,
-                    rawText = cached.rawContent,
+                    rawText = existingCached.rawContent,
                     source = source,
-                    customOffsetMs = cached.offsetMs,
-                    lrcFilePath = cached.lrcFilePath
+                    customOffsetMs = existingCached.offsetMs,
+                    lrcFilePath = existingCached.lrcFilePath
                 )
             }
         }
 
-        // 2. Discover local .lrc sidecar file or embedded lyrics according to user preference
         val discoveryOrder = if (settings.preferEmbeddedLyrics) {
             listOf("EMBEDDED", "LOCAL_LRC")
         } else {
@@ -73,7 +76,8 @@ class LyricsRepository @Inject constructor(
                                 songId = song.id,
                                 rawContent = content,
                                 source = LyricsSource.LOCAL_LRC,
-                                lrcFilePath = localFile.absolutePath
+                                lrcFilePath = localFile.absolutePath,
+                                userOffsetMs = preservedUserOffsetMs
                             )
                         }
                     }
@@ -88,14 +92,27 @@ class LyricsRepository @Inject constructor(
                             songId = song.id,
                             rawContent = embedded,
                             source = LyricsSource.EMBEDDED,
-                            lrcFilePath = null
+                            lrcFilePath = null,
+                            userOffsetMs = preservedUserOffsetMs
                         )
                     }
                 }
             }
         }
 
-        // 3. Optional online LRCLIB lookup if enabled in settings
+        // Fall back to existing cache if preference changed but preferred source doesn't exist
+        if (!forceRefresh && existingCached != null && existingCached.rawContent.isNotBlank()) {
+            val source = runCatching { LyricsSource.valueOf(existingCached.sourceName) }
+                .getOrDefault(LyricsSource.LOCAL_LRC)
+            return@withContext LrcParser.parse(
+                songId = song.id,
+                rawText = existingCached.rawContent,
+                source = source,
+                customOffsetMs = existingCached.offsetMs,
+                lrcFilePath = existingCached.lrcFilePath
+            )
+        }
+
         if (settings.autoFetchOnlineLyrics) {
             val onlineDoc = fetchOnlineLyricsAndCache(song)
             if (onlineDoc.source != LyricsSource.NONE) {
@@ -112,9 +129,24 @@ class LyricsRepository @Inject constructor(
     }
 
     suspend fun importLrcFromUri(songId: Long, documentUri: Uri): LyricsDocument = withContext(Dispatchers.IO) {
-        val rawContent = context.contentResolver.openInputStream(documentUri)?.use { stream ->
-            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText()
-        }.orEmpty()
+        val rawContent = try {
+            context.contentResolver.openInputStream(documentUri)?.use { stream ->
+                val maxChars = 512 * 1024
+                val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
+                val buf = CharArray(8192)
+                val sb = StringBuilder()
+                while (sb.length < maxChars) {
+                    val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                    if (read <= 0) break
+                    sb.append(buf, 0, read)
+                }
+                sb.toString()
+            }.orEmpty()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            ""
+        }
 
         if (rawContent.isBlank()) {
             return@withContext LyricsDocument(
@@ -129,7 +161,8 @@ class LyricsRepository @Inject constructor(
             songId = songId,
             rawContent = rawContent,
             source = LyricsSource.IMPORTED_LRC,
-            lrcFilePath = documentUri.toString()
+            lrcFilePath = documentUri.toString(),
+            userOffsetMs = 0L
         )
     }
 
@@ -147,15 +180,18 @@ class LyricsRepository @Inject constructor(
             songId = songId,
             rawContent = rawLrcOrText,
             source = LyricsSource.IMPORTED_LRC,
-            lrcFilePath = null
+            lrcFilePath = null,
+            userOffsetMs = 0L
         )
     }
 
     suspend fun fetchOnlineLyricsAndCache(song: Song): LyricsDocument = withContext(Dispatchers.IO) {
         try {
+            val cleanArtist = song.artist.takeUnless { it.equals("Unknown Artist", true) || it == "<unknown>" }.orEmpty()
+            val cleanAlbum = song.album.takeUnless { it.equals("Unknown Album", true) || it == "<unknown>" }.orEmpty()
             val trackEncoded = URLEncoder.encode(song.title, "UTF-8")
-            val artistEncoded = URLEncoder.encode(song.artist, "UTF-8")
-            val albumEncoded = URLEncoder.encode(song.album, "UTF-8")
+            val artistEncoded = URLEncoder.encode(cleanArtist, "UTF-8")
+            val albumEncoded = URLEncoder.encode(cleanAlbum, "UTF-8")
             val durationSec = (song.durationMs / 1000L).coerceAtLeast(1L)
             val urlString = "https://lrclib.net/api/get?track_name=$trackEncoded&artist_name=$artistEncoded&album_name=$albumEncoded&duration=$durationSec"
 
@@ -170,21 +206,24 @@ class LyricsRepository @Inject constructor(
                 if (connection.responseCode == HttpURLConnection.HTTP_OK) {
                     val responseBody = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                     val json = JSONObject(responseBody)
-                    val syncedLyrics = json.optString("syncedLyrics", "").trim()
-                    val plainLyrics = json.optString("plainLyrics", "").trim()
+                    val syncedLyrics = if (json.isNull("syncedLyrics")) "" else json.optString("syncedLyrics", "").trim()
+                    val plainLyrics = if (json.isNull("plainLyrics")) "" else json.optString("plainLyrics", "").trim()
                     val bestLyrics = syncedLyrics.ifBlank { plainLyrics }
                     if (bestLyrics.isNotBlank()) {
                         return@withContext cacheAndParse(
                             songId = song.id,
                             rawContent = bestLyrics,
                             source = LyricsSource.ONLINE_CACHE,
-                            lrcFilePath = null
+                            lrcFilePath = null,
+                            userOffsetMs = 0L
                         )
                     }
                 }
             } finally {
                 connection.disconnect()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             // Device is offline or API unreachable; fail silently as an offline-first player
         }
@@ -215,16 +254,34 @@ class LyricsRepository @Inject constructor(
         musicDao.clearAllLyricsCache()
     }
 
+    suspend fun exportLrcToUri(
+        song: Song,
+        document: LyricsDocument,
+        targetUri: Uri
+    ): Boolean = withContext(Dispatchers.IO) {
+        val content = formatExportableLrcContent(song, document)
+        if (content.isBlank()) return@withContext false
+        runCatching {
+            context.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: return@withContext false
+            true
+        }.getOrDefault(false)
+    }
+
     private suspend fun cacheAndParse(
         songId: Long,
         rawContent: String,
         source: LyricsSource,
-        lrcFilePath: String?
+        lrcFilePath: String?,
+        userOffsetMs: Long = 0L
     ): LyricsDocument {
         val doc = LrcParser.parse(
             songId = songId,
             rawText = rawContent,
             source = source,
+            customOffsetMs = userOffsetMs,
             lrcFilePath = lrcFilePath
         )
         musicDao.upsertLyricsCache(
@@ -234,7 +291,7 @@ class LyricsRepository @Inject constructor(
                 isSynced = doc.isSynced,
                 hasWordSync = doc.hasWordSync,
                 sourceName = doc.source.name,
-                offsetMs = doc.offsetMs,
+                offsetMs = userOffsetMs,
                 lrcFilePath = lrcFilePath
             )
         )
@@ -242,6 +299,8 @@ class LyricsRepository @Inject constructor(
     }
 
     private fun findLocalLrcFile(song: Song): File? {
+        val safeArtist = sanitizeFileName(song.artist)
+        val safeTitle = sanitizeFileName(song.title)
         val candidates = mutableListOf<File>()
         if (song.filePath.isNotBlank()) {
             val audioFile = File(song.filePath)
@@ -250,17 +309,82 @@ class LyricsRepository @Inject constructor(
             if (parentDir != null) {
                 candidates.add(File(parentDir, "$baseName.lrc"))
                 candidates.add(File(parentDir, "$baseName.LRC"))
-                candidates.add(File(parentDir, "${song.artist} - ${song.title}.lrc"))
-                candidates.add(File(parentDir, "${song.title}.lrc"))
+                if (safeArtist.isNotBlank() && safeTitle.isNotBlank()) {
+                    candidates.add(File(parentDir, "$safeArtist - $safeTitle.lrc"))
+                }
+                if (safeTitle.isNotBlank()) {
+                    candidates.add(File(parentDir, "$safeTitle.lrc"))
+                }
                 candidates.add(File(parentDir, "Lyrics/$baseName.lrc"))
                 candidates.add(File(parentDir, "lyrics/$baseName.lrc"))
             }
         }
         val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
         if (musicDir != null) {
-            candidates.add(File(musicDir, "Lyrics/${song.artist} - ${song.title}.lrc"))
-            candidates.add(File(musicDir, "Lyrics/${song.title}.lrc"))
+            if (safeArtist.isNotBlank() && safeTitle.isNotBlank()) {
+                candidates.add(File(musicDir, "Lyrics/$safeArtist - $safeTitle.lrc"))
+            }
+            if (safeTitle.isNotBlank()) {
+                candidates.add(File(musicDir, "Lyrics/$safeTitle.lrc"))
+            }
         }
         return candidates.firstOrNull { it.exists() && it.isFile && it.canRead() }
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        return raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+    }
+
+    companion object {
+        fun formatExportableLrcContent(song: Song, document: LyricsDocument): String {
+            if (document.lines.isEmpty() && document.rawText.isBlank()) return ""
+            return buildString {
+                if (song.title.isNotBlank()) appendLine("[ti:${song.title}]")
+                if (song.artist.isNotBlank()) appendLine("[ar:${song.artist}]")
+                if (song.album.isNotBlank()) appendLine("[al:${song.album}]")
+                if (document.offsetMs != 0L) appendLine("[offset:${document.offsetMs}]")
+
+                if (document.isSynced && document.lines.isNotEmpty()) {
+                    for (line in document.lines) {
+                        val lineTag = formatLrcTimestamp(line.startTimeMs)
+                        if (line.hasWordTimestamps) {
+                            append(lineTag)
+                            line.words.forEachIndexed { idx, w ->
+                                if (idx > 0) append(" ")
+                                append(formatWordTimestamp(w.startTimeMs))
+                                append(w.text.trim())
+                            }
+                            appendLine()
+                        } else {
+                            append(lineTag)
+                            appendLine(line.text)
+                        }
+                        if (!line.translation.isNullOrBlank()) {
+                            append(lineTag)
+                            appendLine(line.translation)
+                        }
+                    }
+                } else {
+                    append(document.rawText.trim())
+                    appendLine()
+                }
+            }.trimEnd() + "\n"
+        }
+
+        private fun formatLrcTimestamp(timeMs: Long): String {
+            val safe = timeMs.coerceAtLeast(0L)
+            val minutes = safe / 60_000L
+            val seconds = (safe % 60_000L) / 1_000L
+            val centis = (safe % 1_000L) / 10L
+            return String.format(java.util.Locale.US, "[%02d:%02d.%02d]", minutes, seconds, centis)
+        }
+
+        private fun formatWordTimestamp(timeMs: Long): String {
+            val safe = timeMs.coerceAtLeast(0L)
+            val minutes = safe / 60_000L
+            val seconds = (safe % 60_000L) / 1_000L
+            val centis = (safe % 1_000L) / 10L
+            return String.format(java.util.Locale.US, "<%02d:%02d.%02d>", minutes, seconds, centis)
+        }
     }
 }

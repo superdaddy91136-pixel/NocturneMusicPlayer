@@ -1,6 +1,5 @@
 package com.nocturne.music.ui.components
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -11,23 +10,23 @@ import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.runtime.remember
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import com.nocturne.music.designsystem.NocturnePalette
-import kotlin.math.abs
 
 /**
  * Displays album or artist artwork with a custom audiophile vinyl/obsidian fallback
@@ -77,24 +76,24 @@ fun ArtworkImage(
                 .crossfade(true)
                 .build()
         }
-        SubcomposeAsyncImage(
-            model = request,
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Crop,
-            modifier = baseModifier,
-            loading = {
-                VinylArtworkFallback(
-                    iconSize = iconSize,
-                    modifier = Modifier.fillMaxSize()
-                )
-            },
-            error = {
+        var showFallback by remember(artworkUri, artworkKey) { mutableStateOf(true) }
+        Box(modifier = baseModifier) {
+            if (showFallback) {
                 VinylArtworkFallback(
                     iconSize = iconSize,
                     modifier = Modifier.fillMaxSize()
                 )
             }
-        )
+            AsyncImage(
+                model = request,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                onState = { state ->
+                    showFallback = state !is AsyncImagePainter.State.Success
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
     }
 }
 

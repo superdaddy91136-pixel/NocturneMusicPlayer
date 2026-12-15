@@ -1,9 +1,12 @@
 package com.nocturne.music.ui.nowplaying
 
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,7 +35,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,18 +45,19 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.music.designsystem.NocturnePalette
 import com.nocturne.music.model.LyricsDocument
 import com.nocturne.music.model.PlaybackUiState
 import com.nocturne.music.model.Song
-import com.nocturne.music.model.TimeFormatUtils
-import kotlin.math.roundToLong
+import com.nocturne.music.model.UserSettings
+import com.nocturne.music.ui.lyrics.SynchronizedLyricsView
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun LyricsFocusScreen(
@@ -69,9 +72,25 @@ fun LyricsFocusScreen(
     onImportLrcClick: () -> Unit,
     onFetchOnlineClick: () -> Unit,
     onOpenTrackContext: (Song) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    userSettings: UserSettings = UserSettings(),
+    positionMsFlow: StateFlow<Long>? = null,
+    onEditLyricsClick: () -> Unit = {},
+    onAdjustOffsetMs: (Long) -> Unit = {},
+    onExportLrcClick: (() -> Unit)? = null
 ) {
     val song = playbackState.currentSong ?: return
+    val context = LocalContext.current
+
+    DisposableEffect(userSettings.keepScreenOnDuringLyrics) {
+        val window = (context as? ComponentActivity)?.window
+        if (userSettings.keepScreenOnDuringLyrics) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     val animatedColor by androidx.compose.animation.animateColorAsState(
         targetValue = songColor,
@@ -157,16 +176,21 @@ fun LyricsFocusScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp)
+                    .padding(horizontal = 8.dp)
             ) {
-                InteractiveLyricsStage(
-                    song = song,
+                SynchronizedLyricsView(
                     lyricsDocument = lyricsDocument,
                     isLoading = isLoadingLyrics,
                     currentPositionMs = playbackState.positionMs,
+                    positionMsFlow = positionMsFlow,
+                    fontSizePreference = userSettings.lyricsFontSize,
+                    wordLevelKaraokeEnabled = userSettings.wordLevelKaraokeHighlight,
                     onSeekToLine = onSeekTo,
                     onImportLrcClick = onImportLrcClick,
-                    onFetchOnlineClick = onFetchOnlineClick
+                    onEditLyricsClick = onEditLyricsClick,
+                    onFetchOnlineClick = onFetchOnlineClick,
+                    onExportLrcClick = if (lyricsDocument.lines.isNotEmpty() || lyricsDocument.rawText.isNotBlank()) onExportLrcClick else null,
+                    onAdjustOffsetMs = onAdjustOffsetMs
                 )
             }
 
@@ -225,112 +249,14 @@ fun LyricsFocusScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // 5. Seek bar & time labels
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp)
-            ) {
-                var barWidth by remember { mutableStateOf(0) }
-                var isScrubbing by remember { mutableStateOf(false) }
-                var scrubFraction by remember { mutableFloatStateOf(0f) }
-
-                val displayedFraction = if (isScrubbing) scrubFraction else playbackState.progressFraction
-                val displayedPositionMs = if (isScrubbing) {
-                    (scrubFraction * playbackState.durationMs).roundToLong()
-                } else {
-                    playbackState.positionMs
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(32.dp)
-                        .onSizeChanged { barWidth = it.width }
-                        .pointerInput(playbackState.durationMs) {
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    if (barWidth > 0) {
-                                        val fraction = (offset.x / barWidth).coerceIn(0f, 1f)
-                                        val targetMs = (fraction * playbackState.durationMs).roundToLong()
-                                        onSeekTo(targetMs)
-                                    }
-                                }
-                            )
-                        }
-                        .pointerInput(playbackState.durationMs) {
-                            detectDragGestures(
-                                onDragStart = { offset ->
-                                    isScrubbing = true
-                                    if (barWidth > 0) {
-                                        scrubFraction = (offset.x / barWidth).coerceIn(0f, 1f)
-                                    }
-                                },
-                                onDrag = { change, _ ->
-                                    change.consume()
-                                    if (barWidth > 0) {
-                                        scrubFraction = (change.position.x / barWidth).coerceIn(0f, 1f)
-                                    }
-                                },
-                                onDragEnd = {
-                                    val targetMs = (scrubFraction * playbackState.durationMs).roundToLong()
-                                    isScrubbing = false
-                                    onSeekTo(targetMs)
-                                },
-                                onDragCancel = {
-                                    isScrubbing = false
-                                }
-                            )
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(1.5.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(displayedFraction.coerceIn(0f, 1f))
-                            .height(3.dp)
-                            .align(Alignment.CenterStart)
-                            .clip(RoundedCornerShape(1.5.dp))
-                            .background(Color.White)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(displayedFraction.coerceIn(0f, 1f))
-                            .height(3.dp)
-                            .align(Alignment.CenterStart),
-                        contentAlignment = Alignment.CenterEnd
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .background(Color.White)
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = TimeFormatUtils.formatDurationMillis(displayedPositionMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isScrubbing) Color.White else NocturnePalette.TextSecondary
-                    )
-                    Text(
-                        text = TimeFormatUtils.formatDurationMillis((playbackState.durationMs - displayedPositionMs).coerceAtLeast(0L)),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NocturnePalette.TextMuted
-                    )
-                }
-            }
+            // 5. Seek bar & time labels (isolated position collector)
+            NowPlayingScrubBar(
+                durationMs = playbackState.durationMs,
+                fallbackPositionMs = playbackState.positionMs,
+                positionMsFlow = positionMsFlow,
+                onSeekTo = onSeekTo,
+                modifier = Modifier.padding(horizontal = 24.dp)
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 

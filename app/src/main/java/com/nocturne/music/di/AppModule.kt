@@ -25,7 +25,7 @@ object AppModule {
             NocturneDatabase::class.java,
             "nocturne_music.db"
         )
-            .fallbackToDestructiveMigration()
+            .fallbackToDestructiveMigrationOnDowngrade()
             .build()
     }
 

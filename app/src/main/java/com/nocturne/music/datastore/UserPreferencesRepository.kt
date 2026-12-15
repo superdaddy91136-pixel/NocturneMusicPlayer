@@ -33,6 +33,10 @@ private val Context.nocturneDataStore: DataStore<Preferences> by preferencesData
     name = "nocturne_preferences"
 )
 
+private val Context.playbackSessionDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "nocturne_playback_session"
+)
+
 data class PersistedPlaybackSession(
     val queueSongIds: List<Long> = emptyList(),
     val currentIndex: Int = 0,
@@ -48,6 +52,7 @@ class UserPreferencesRepository @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private val dataStore = context.nocturneDataStore
+    private val sessionDataStore = context.playbackSessionDataStore
 
     private object Keys {
         val HAS_COMPLETED_INITIAL_SCAN = booleanPreferencesKey("has_completed_initial_scan")
@@ -161,8 +166,11 @@ class UserPreferencesRepository @Inject constructor(
             val enabled = prefs[Keys.EQ_ENABLED] ?: false
             val preset = prefs[Keys.EQ_PRESET] ?: "Flat Reference"
             val csv = prefs[Keys.EQ_BANDS_CSV]
-            val parsedLevels = csv?.split(",")?.mapNotNull { it.trim().toIntOrNull() }
-                ?: EqualizerState.presetCurveMb(preset)
+            val parsedLevels = if (csv.isNullOrBlank()) {
+                EqualizerState.presetCurveMb(preset)
+            } else {
+                csv.split(",").mapNotNull { it.trim().toIntOrNull() }
+            }
             val defaultBands = EqualizerState.defaultBands().mapIndexed { idx, band ->
                 band.copy(levelMillibels = parsedLevels.getOrElse(idx) { 0 })
             }
@@ -177,18 +185,28 @@ class UserPreferencesRepository @Inject constructor(
         }
 
     suspend fun getPersistedPlaybackSession(): PersistedPlaybackSession {
-        val prefs = dataStore.data.catch { emit(emptyPreferences()) }.first()
+        val sessionPrefs = sessionDataStore.data
+            .catch { if (it is IOException) emit(emptyPreferences()) else throw it }
+            .first()
+        val prefs = if (sessionPrefs.contains(Keys.SAVED_QUEUE_IDS) || sessionPrefs.contains(Keys.SAVED_REPEAT_MODE)) {
+            sessionPrefs
+        } else {
+            // One-time fallback for sessions previously stored in main preferences
+            dataStore.data
+                .catch { if (it is IOException) emit(emptyPreferences()) else throw it }
+                .first()
+        }
         val idsString = prefs[Keys.SAVED_QUEUE_IDS].orEmpty()
         val ids = idsString.split(",")
             .mapNotNull { it.trim().toLongOrNull() }
-        val index = prefs[Keys.SAVED_QUEUE_INDEX] ?: 0
-        val position = prefs[Keys.SAVED_POSITION_MS] ?: 0L
+        val index = (prefs[Keys.SAVED_QUEUE_INDEX] ?: 0).coerceAtLeast(0)
+        val position = (prefs[Keys.SAVED_POSITION_MS] ?: 0L).coerceAtLeast(0L)
         val shuffle = prefs[Keys.SAVED_SHUFFLE] ?: false
         val repeat = runCatching {
             RepeatModeState.valueOf(prefs[Keys.SAVED_REPEAT_MODE] ?: RepeatModeState.OFF.name)
         }.getOrDefault(RepeatModeState.OFF)
-        val speed = prefs[Keys.SAVED_SPEED] ?: 1.0f
-        val pitch = prefs[Keys.SAVED_PITCH] ?: 1.0f
+        val speed = (prefs[Keys.SAVED_SPEED] ?: 1.0f).coerceIn(0.5f, 2.0f)
+        val pitch = (prefs[Keys.SAVED_PITCH] ?: 1.0f).coerceIn(0.5f, 2.0f)
         return PersistedPlaybackSession(
             queueSongIds = ids,
             currentIndex = index,
@@ -209,14 +227,23 @@ class UserPreferencesRepository @Inject constructor(
         playbackSpeed: Float,
         playbackPitch: Float
     ) {
-        dataStore.edit { prefs ->
-            prefs[Keys.SAVED_QUEUE_IDS] = queueSongIds.take(500).joinToString(",")
-            prefs[Keys.SAVED_QUEUE_INDEX] = currentIndex.coerceAtLeast(0)
+        val maxWindow = 500
+        val (slicedIds, adjustedIndex) = if (queueSongIds.size <= maxWindow) {
+            queueSongIds to currentIndex.coerceAtLeast(0)
+        } else {
+            val safeIdx = currentIndex.coerceIn(0, queueSongIds.lastIndex)
+            val half = maxWindow / 2
+            val start = (safeIdx - half).coerceIn(0, queueSongIds.size - maxWindow)
+            queueSongIds.subList(start, start + maxWindow) to (safeIdx - start)
+        }
+        sessionDataStore.edit { prefs ->
+            prefs[Keys.SAVED_QUEUE_IDS] = slicedIds.joinToString(",")
+            prefs[Keys.SAVED_QUEUE_INDEX] = adjustedIndex
             prefs[Keys.SAVED_POSITION_MS] = positionMs.coerceAtLeast(0L)
             prefs[Keys.SAVED_SHUFFLE] = shuffleEnabled
             prefs[Keys.SAVED_REPEAT_MODE] = repeatMode.name
-            prefs[Keys.SAVED_SPEED] = playbackSpeed
-            prefs[Keys.SAVED_PITCH] = playbackPitch
+            prefs[Keys.SAVED_SPEED] = playbackSpeed.coerceIn(0.5f, 2.0f)
+            prefs[Keys.SAVED_PITCH] = playbackPitch.coerceIn(0.5f, 2.0f)
         }
     }
 
@@ -353,6 +380,42 @@ class UserPreferencesRepository @Inject constructor(
             it[Keys.EQ_BASS_BOOST] = bassBoost.coerceIn(0, 1000)
             it[Keys.EQ_VIRTUALIZER] = virtualizer.coerceIn(0, 1000)
             it[Keys.EQ_LOUDNESS_MB] = loudnessMb.coerceIn(0, 1500)
+        }
+    }
+
+    suspend fun restoreSettingsFromBackup(settings: UserSettings) {
+        dataStore.edit { prefs ->
+            prefs[Keys.USER_PROFILE_NAME] = settings.profileName
+            if (settings.profilePictureUri != null) {
+                prefs[Keys.USER_PROFILE_PICTURE_URI] = settings.profilePictureUri
+            } else {
+                prefs.remove(Keys.USER_PROFILE_PICTURE_URI)
+            }
+            prefs[Keys.GAPLESS_PLAYBACK] = settings.gaplessPlayback
+            prefs[Keys.CROSSFADE_SEC] = settings.crossfadeDurationSec.coerceIn(0, 12)
+            prefs[Keys.IS_LIBRARY_GRID_VIEW] = settings.isLibraryGridView
+            prefs[Keys.IS_LIBRARY_LANDING_GRID_VIEW] = settings.isLibraryLandingGridView
+            prefs[Keys.VOLUME_NORMALIZATION] = settings.volumeNormalization
+            prefs[Keys.NORMALIZATION_PREAMP_DB] = settings.normalizationPreampDb.coerceIn(-6f, 6f)
+            prefs[Keys.RESUME_ON_BLUETOOTH] = settings.resumeOnBluetoothConnect
+            prefs[Keys.PAUSE_ON_ZERO_VOLUME] = settings.pauseOnZeroVolume
+            prefs[Keys.REMEMBER_PLAYBACK_POSITION] = settings.rememberPlaybackPosition
+            prefs[Keys.DEFAULT_PLAYBACK_SPEED] = settings.defaultPlaybackSpeed.coerceIn(0.5f, 2.0f)
+            prefs[Keys.AUTO_FETCH_ONLINE_LYRICS] = settings.autoFetchOnlineLyrics
+            prefs[Keys.PREFER_EMBEDDED_LYRICS] = settings.preferEmbeddedLyrics
+            prefs[Keys.WORD_LEVEL_KARAOKE] = settings.wordLevelKaraokeHighlight
+            prefs[Keys.KEEP_SCREEN_ON_LYRICS] = settings.keepScreenOnDuringLyrics
+            prefs[Keys.LYRICS_FONT_SIZE] = settings.lyricsFontSize.name
+            prefs[Keys.DYNAMIC_BG_STYLE] = settings.dynamicBackgroundStyle.name
+            prefs[Keys.HIGH_QUALITY_ARTWORK] = settings.highQualityArtworkCache
+            prefs[Keys.SMOOTH_ARTWORK_TRANSITIONS] = settings.smoothArtworkTransitions
+            prefs[Keys.REDUCED_MOTION] = settings.reducedMotion
+            prefs[Keys.MIN_TRACK_DURATION_SEC] = settings.minimumTrackDurationSec.coerceIn(0, 120)
+            prefs[Keys.IGNORE_RINGTONES] = settings.ignoreRingtoneAndNotificationFolders
+            prefs[Keys.SONG_SORT_OPTION] = settings.songSortOption.name
+            prefs[Keys.SONG_SORT_DIRECTION] = settings.songSortDirection.name
+            prefs[Keys.ALBUM_SORT_OPTION] = settings.albumSortOption.name
+            prefs[Keys.ARTIST_SORT_OPTION] = settings.artistSortOption.name
         }
     }
 }

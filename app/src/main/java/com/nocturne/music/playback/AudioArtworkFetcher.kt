@@ -14,55 +14,64 @@ import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.fetch.SourceResult
 import coil.request.Options
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import coil.size.pxOrElse
+import kotlinx.coroutines.CancellationException
 import okio.Buffer
 
 class AudioArtworkFetcher(
     private val uri: Uri,
-    private val context: Context
+    private val context: Context,
+    private val targetSize: coil.size.Size
 ) : Fetcher {
 
-    override suspend fun fetch(): FetchResult? = withContext(Dispatchers.IO) {
+    override suspend fun fetch(): FetchResult? {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
-                    val bitmap = context.contentResolver.loadThumbnail(uri, Size(800, 800), null)
-                    return@withContext DrawableResult(
+                    val width = targetSize.width.pxOrElse { 800 }.coerceIn(64, 1000)
+                    val height = targetSize.height.pxOrElse { 800 }.coerceIn(64, 1000)
+                    val bitmap = context.contentResolver.loadThumbnail(uri, Size(width, height), null)
+                    return DrawableResult(
                         drawable = BitmapDrawable(context.resources, bitmap),
                         isSampled = true,
                         dataSource = DataSource.DISK
                     )
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Exception) {
                     // Fallback to MediaMetadataRetriever if loadThumbnail fails
                 }
             }
 
             val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(context, uri)
-            val picture = retriever.embeddedPicture
-            retriever.release()
+            val picture = try {
+                retriever.setDataSource(context, uri)
+                retriever.embeddedPicture
+            } finally {
+                runCatching { retriever.release() }
+            }
 
-            if (picture != null) {
+            if (picture != null && picture.isNotEmpty()) {
                 val buffer = Buffer().apply { write(picture) }
-                return@withContext SourceResult(
+                return SourceResult(
                     source = ImageSource(buffer, context),
-                    mimeType = "image/jpeg",
+                    mimeType = null,
                     dataSource = DataSource.DISK
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             // Ignore extraction errors and return null
         }
-        null
+        return null
     }
 
     class Factory(private val context: Context) : Fetcher.Factory<Uri> {
         override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
-            // Only handle audio media URIs
             val path = data.toString()
             if (path.startsWith("content://media/") && path.contains("/audio/media/")) {
-                return AudioArtworkFetcher(data, context)
+                return AudioArtworkFetcher(data, context, options.size)
             }
             return null
         }

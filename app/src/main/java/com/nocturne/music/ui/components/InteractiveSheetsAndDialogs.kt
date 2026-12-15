@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,6 +47,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -216,6 +218,40 @@ fun AddToPlaylistDialog(
     onSelectPlaylist: (Playlist) -> Unit,
     onCreateNewPlaylist: (String) -> Unit
 ) {
+    PlaylistSelectionDialog(
+        title = "Add \"${song.title}\" to Playlist",
+        playlists = playlists,
+        onDismiss = onDismiss,
+        onSelectPlaylist = onSelectPlaylist,
+        onCreateNewPlaylist = onCreateNewPlaylist
+    )
+}
+
+@Composable
+fun BatchAddToPlaylistDialog(
+    songCount: Int,
+    playlists: List<Playlist>,
+    onDismiss: () -> Unit,
+    onSelectPlaylist: (Playlist) -> Unit,
+    onCreateNewPlaylist: (String) -> Unit
+) {
+    PlaylistSelectionDialog(
+        title = "Add $songCount tracks to Playlist",
+        playlists = playlists,
+        onDismiss = onDismiss,
+        onSelectPlaylist = onSelectPlaylist,
+        onCreateNewPlaylist = onCreateNewPlaylist
+    )
+}
+
+@Composable
+private fun PlaylistSelectionDialog(
+    title: String,
+    playlists: List<Playlist>,
+    onDismiss: () -> Unit,
+    onSelectPlaylist: (Playlist) -> Unit,
+    onCreateNewPlaylist: (String) -> Unit
+) {
     var newPlaylistName by remember { mutableStateOf("") }
     val atmosphere = LocalArtworkAtmosphere.current
 
@@ -225,7 +261,7 @@ fun AddToPlaylistDialog(
         titleContentColor = NocturnePalette.TextPrimary,
         textContentColor = NocturnePalette.TextSecondary,
         title = {
-            Text("Add \"${song.title}\" to Playlist", style = MaterialTheme.typography.titleLarge)
+            Text(title, style = MaterialTheme.typography.titleLarge)
         },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -257,7 +293,7 @@ fun AddToPlaylistDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Create & Add Track",
+                            text = "Create & Add",
                             style = MaterialTheme.typography.labelLarge,
                             color = NocturnePalette.AmoledBlack
                         )
@@ -272,7 +308,7 @@ fun AddToPlaylistDialog(
                         color = NocturnePalette.TextMuted
                     )
                 } else {
-                    LazyColumn(modifier = Modifier.height(210.dp)) {
+                    LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
                         items(playlists, key = { it.id }) { playlist ->
                             Row(
                                 modifier = Modifier
@@ -381,13 +417,14 @@ fun CreateOrRenamePlaylistDialog(
 fun MetadataEditorDialog(
     song: Song,
     onDismiss: () -> Unit,
-    onSave: (title: String, artist: String, album: String, genre: String, year: Int?) -> Unit
+    onSave: (title: String, artist: String, album: String, genre: String, year: Int?, writeToFile: Boolean) -> Unit
 ) {
     var title by remember { mutableStateOf(song.title) }
     var artist by remember { mutableStateOf(song.artist) }
     var album by remember { mutableStateOf(song.album) }
     var genre by remember { mutableStateOf(song.genre) }
     var yearStr by remember { mutableStateOf(if (song.year > 0) song.year.toString() else "") }
+    var writeToFile by remember { mutableStateOf(false) }
     val atmosphere = LocalArtworkAtmosphere.current
 
     AlertDialog(
@@ -420,11 +457,20 @@ fun MetadataEditorDialog(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(4.dp))
+                val fieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = atmosphere.primaryAccent,
+                    unfocusedBorderColor = NocturnePalette.GlassBorderHairline,
+                    focusedTextColor = NocturnePalette.TextPrimary,
+                    unfocusedTextColor = NocturnePalette.TextPrimary,
+                    focusedLabelColor = atmosphere.primaryAccent,
+                    unfocusedLabelColor = NocturnePalette.TextSecondary
+                )
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
                     label = { Text("Title") },
                     singleLine = true,
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -432,6 +478,7 @@ fun MetadataEditorDialog(
                     onValueChange = { artist = it },
                     label = { Text("Artist") },
                     singleLine = true,
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -439,6 +486,7 @@ fun MetadataEditorDialog(
                     onValueChange = { album = it },
                     label = { Text("Album") },
                     singleLine = true,
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -447,6 +495,7 @@ fun MetadataEditorDialog(
                         onValueChange = { genre = it },
                         label = { Text("Genre") },
                         singleLine = true,
+                        colors = fieldColors,
                         modifier = Modifier.weight(1f)
                     )
                     OutlinedTextField(
@@ -454,15 +503,49 @@ fun MetadataEditorDialog(
                         onValueChange = { yearStr = it.filter { ch -> ch.isDigit() }.take(4) },
                         label = { Text("Year") },
                         singleLine = true,
+                        colors = fieldColors,
                         modifier = Modifier.width(96.dp)
                     )
+                }
+                if (song.id > 0L) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Write tags into audio file",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = NocturnePalette.TextPrimary
+                            )
+                            Text(
+                                text = "Persist ID3/Vorbis metadata directly on storage",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NocturnePalette.TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = writeToFile,
+                            onCheckedChange = { writeToFile = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = androidx.compose.ui.graphics.Color(0xFF0B1A12),
+                                checkedTrackColor = NocturnePalette.EmeraldGlow,
+                                checkedBorderColor = NocturnePalette.EmeraldGlow,
+                                uncheckedThumbColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.60f),
+                                uncheckedTrackColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.12f),
+                                uncheckedBorderColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.24f)
+                            )
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             TextButton(
                 onClick = {
-                    onSave(title, artist, album, genre, yearStr.toIntOrNull())
+                    onSave(title, artist, album, genre, yearStr.toIntOrNull(), writeToFile)
                     onDismiss()
                 }
             ) {
@@ -506,6 +589,12 @@ fun ManualLyricsEditorDialog(
                     placeholder = { Text("[00:12.40]First lyric line...\n[00:16.80]Second lyric line...") },
                     minLines = 8,
                     maxLines = 14,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = atmosphere.primaryAccent,
+                        unfocusedBorderColor = NocturnePalette.GlassBorderHairline,
+                        focusedTextColor = NocturnePalette.TextPrimary,
+                        unfocusedTextColor = NocturnePalette.TextPrimary
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -645,7 +734,17 @@ fun SleepTimerBottomSheet(
                 Text("Gradual 10-second fade-out", style = MaterialTheme.typography.bodyLarge)
                 Switch(
                     checked = fadeOut,
-                    onCheckedChange = { fadeOut = it },
+                    onCheckedChange = { newFade ->
+                        fadeOut = newFade
+                        if (sleepTimerState.isActive) {
+                            val activeMinutes = if (sleepTimerState.stopAtEndOfTrack && sleepTimerState.totalDurationMinutes == 0) {
+                                0
+                            } else {
+                                ((sleepTimerState.remainingMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                            }
+                            onStartTimer(activeMinutes, stopAtTrackEnd, newFade)
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = androidx.compose.ui.graphics.Color(0xFF0B1A12),
                         checkedTrackColor = NocturnePalette.EmeraldGlow,
@@ -665,7 +764,17 @@ fun SleepTimerBottomSheet(
                 Text("Finish playing last track before pausing", style = MaterialTheme.typography.bodyLarge)
                 Switch(
                     checked = stopAtTrackEnd,
-                    onCheckedChange = { stopAtTrackEnd = it },
+                    onCheckedChange = { newStopAtEnd ->
+                        stopAtTrackEnd = newStopAtEnd
+                        if (sleepTimerState.isActive) {
+                            val activeMinutes = if (sleepTimerState.totalDurationMinutes == 0) {
+                                0
+                            } else {
+                                ((sleepTimerState.remainingMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                            }
+                            onStartTimer(activeMinutes, newStopAtEnd, fadeOut)
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = androidx.compose.ui.graphics.Color(0xFF0B1A12),
                         checkedTrackColor = NocturnePalette.EmeraldGlow,
@@ -801,16 +910,17 @@ fun EqualizerBottomSheet(
     ) -> Unit
 ) {
     val atmosphere = LocalArtworkAtmosphere.current
-    var enabled by remember(equalizerState.enabled) { mutableStateOf(equalizerState.enabled) }
-    var currentPreset by remember(equalizerState.currentPresetName) { mutableStateOf(equalizerState.currentPresetName) }
-    val bandLevels = remember(equalizerState.bands) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var enabled by remember { mutableStateOf(equalizerState.enabled) }
+    var currentPreset by remember { mutableStateOf(equalizerState.currentPresetName) }
+    val bandLevels = remember {
         mutableStateListOf<Int>().apply {
             addAll(equalizerState.bands.map { it.levelMillibels })
         }
     }
-    var bassBoost by remember(equalizerState.bassBoostStrength) { mutableIntStateOf(equalizerState.bassBoostStrength) }
-    var virtualizer by remember(equalizerState.virtualizerStrength) { mutableIntStateOf(equalizerState.virtualizerStrength) }
-    var loudnessMb by remember(equalizerState.loudnessGainMb) { mutableIntStateOf(equalizerState.loudnessGainMb) }
+    var bassBoost by remember { mutableIntStateOf(equalizerState.bassBoostStrength) }
+    var virtualizer by remember { mutableIntStateOf(equalizerState.virtualizerStrength) }
+    var loudnessMb by remember { mutableIntStateOf(equalizerState.loudnessGainMb) }
 
     fun pushUpdate() {
         onUpdateEqualizer(enabled, currentPreset, bandLevels.toList(), bassBoost, virtualizer, loudnessMb)
@@ -818,6 +928,7 @@ fun EqualizerBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = NocturnePalette.ObsidianSurface,
         contentColor = NocturnePalette.TextPrimary
     ) {

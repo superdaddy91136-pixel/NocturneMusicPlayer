@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
@@ -58,9 +57,11 @@ import com.nocturne.music.R
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.music.designsystem.LocalArtworkAtmosphere
 import com.nocturne.music.designsystem.NocturnePalette
 import com.nocturne.music.model.PlaybackUiState
+import kotlinx.coroutines.flow.StateFlow
 
 enum class PrimaryDestination(
     val route: String,
@@ -83,7 +84,8 @@ fun PersistentMiniPlayer(
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
     onToggleFavorite: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    positionMsFlow: StateFlow<Long>? = null
 ) {
     val song = playbackState.currentSong
     val atmosphere = LocalArtworkAtmosphere.current
@@ -120,15 +122,14 @@ fun PersistentMiniPlayer(
                         )
                     )
                     .drawWithCache {
+                        val highlightBrush = Brush.verticalGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.10f), Color.Transparent),
+                            startY = 0f,
+                            endY = size.height * 0.4f
+                        )
                         onDrawWithContent {
                             drawContent()
-                            drawRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(Color.White.copy(alpha = 0.10f), Color.Transparent),
-                                    startY = 0f,
-                                    endY = size.height * 0.4f
-                                )
-                            )
+                            drawRect(brush = highlightBrush)
                         }
                     }
                     .border(
@@ -219,19 +220,44 @@ fun PersistentMiniPlayer(
                     }
                 }
 
-                LinearProgressIndicator(
-                    progress = { playbackState.progressFraction },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.2.dp)
-                        .padding(horizontal = 6.dp),
-                    color = atmosphere.primaryAccent,
-                    trackColor = Color.White.copy(alpha = 0.08f),
-                    strokeCap = StrokeCap.Round
+                MiniPlayerProgressBar(
+                    positionMsFlow = positionMsFlow,
+                    fallbackPositionMs = playbackState.positionMs,
+                    durationMs = playbackState.durationMs,
+                    color = atmosphere.primaryAccent
                 )
             }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    positionMsFlow: StateFlow<Long>?,
+    fallbackPositionMs: Long,
+    durationMs: Long,
+    color: Color
+) {
+    val positionMs = if (positionMsFlow != null) {
+        positionMsFlow.collectAsStateWithLifecycle().value
+    } else {
+        fallbackPositionMs
+    }
+    val fraction = if (durationMs > 0L) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.2.dp)
+            .padding(horizontal = 6.dp),
+        color = color,
+        trackColor = Color.White.copy(alpha = 0.08f),
+        strokeCap = StrokeCap.Round
+    )
 }
 
 @Composable

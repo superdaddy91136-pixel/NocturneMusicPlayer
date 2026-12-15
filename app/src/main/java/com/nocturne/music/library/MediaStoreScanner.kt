@@ -10,8 +10,10 @@ import android.os.Build
 import android.provider.MediaStore
 import com.nocturne.music.database.SongEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.jaudiotagger.audio.AudioFileIO
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -22,6 +24,11 @@ data class ExtendedAudioSpecs(
     val channels: Int,
     val replayGainDb: Float,
     val genre: String?
+)
+
+data class MediaScanResult(
+    val songs: List<SongEntity>,
+    val succeeded: Boolean
 )
 
 @Singleton
@@ -37,9 +44,12 @@ class MediaStoreScanner @Inject constructor(
         ignoreRingtones: Boolean,
         excludedFolders: Set<String>,
         existingSongsById: Map<Long, SongEntity>
-    ): List<SongEntity> = withContext(Dispatchers.IO) {
+    ): MediaScanResult = withContext(Dispatchers.IO) {
         val results = ArrayList<SongEntity>(512)
-        val genreMap = queryGenreMap()
+        val normalizedExcluded = excludedFolders.map { it.trimEnd('/') }.filter { it.isNotBlank() }
+        // On Android R+ (API 30+), GENRE is queried directly on the main audio cursor; skip N+1 genre queries.
+        val genreMap = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) queryGenreMap() else emptyMap()
+        var succeeded = false
 
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -126,7 +136,7 @@ class MediaStoreScanner @Inject constructor(
                     val folderPath = parentFile?.absolutePath ?: "/storage/emulated/0/Music"
                     val folderName = parentFile?.name?.takeIf { it.isNotBlank() } ?: "Music"
 
-                    if (excludedFolders.any { excluded ->
+                    if (normalizedExcluded.any { excluded ->
                             folderPath.equals(excluded, ignoreCase = true) ||
                                 folderPath.startsWith("$excluded/", ignoreCase = true)
                         }
@@ -195,6 +205,9 @@ class MediaStoreScanner @Inject constructor(
                     val albumArtUri = contentUri
 
                     val existing = existingSongsById[id]
+                    val fileUnchanged = existing != null &&
+                        existing.dateModifiedSec == dateModified &&
+                        existing.sizeBytes == sizeBytes
                     results.add(
                         SongEntity(
                             id = id,
@@ -212,9 +225,9 @@ class MediaStoreScanner @Inject constructor(
                             dateModifiedSec = dateModified,
                             sizeBytes = sizeBytes,
                             mimeType = mimeType,
-                            bitrateKbps = existing?.bitrateKbps?.takeIf { it > 0 } ?: estimatedBitrateKbps,
-                            sampleRateHz = existing?.sampleRateHz?.takeIf { it > 0 } ?: 44100,
-                            channels = existing?.channels?.takeIf { it > 0 } ?: 2,
+                            bitrateKbps = if (fileUnchanged && existing!!.bitrateKbps > 0) existing.bitrateKbps else estimatedBitrateKbps,
+                            sampleRateHz = if (fileUnchanged && existing!!.sampleRateHz > 0) existing.sampleRateHz else 44100,
+                            channels = if (fileUnchanged && existing!!.channels > 0) existing.channels else 2,
                             filePath = filePath,
                             folderPath = folderPath,
                             folderName = folderName,
@@ -223,23 +236,27 @@ class MediaStoreScanner @Inject constructor(
                             isFavorite = existing?.isFavorite ?: false,
                             playCount = existing?.playCount ?: 0,
                             lastPlayedAtMs = existing?.lastPlayedAtMs ?: 0L,
-                            replayGainDb = existing?.replayGainDb ?: 0f,
+                            replayGainDb = if (fileUnchanged) existing!!.replayGainDb else 0f,
                             customTitleOverride = existing?.customTitleOverride,
                             customArtistOverride = existing?.customArtistOverride,
                             customAlbumOverride = existing?.customAlbumOverride,
                             customGenreOverride = existing?.customGenreOverride,
-                            customYearOverride = existing?.customYearOverride
+                            customYearOverride = existing?.customYearOverride,
+                            customArtworkUpdatedAtMs = existing?.customArtworkUpdatedAtMs ?: 0L
                         )
                     )
                 }
+                succeeded = true
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: SecurityException) {
-            // Permission not yet granted; return empty list gracefully
+            // Permission not yet granted; mark scan unsuccessful so existing DB rows are preserved
         } catch (_: Throwable) {
             // Handle unexpected MediaStore cursor failure gracefully
         }
 
-        results
+        MediaScanResult(songs = results, succeeded = succeeded)
     }
 
     private fun queryGenreMap(): Map<Long, String> {
@@ -269,6 +286,8 @@ class MediaStoreScanner @Inject constructor(
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             // Ignore genre query issues on devices with custom MediaStore providers
         }
@@ -278,11 +297,15 @@ class MediaStoreScanner @Inject constructor(
     /**
      * Reads exact sample rate, channel count, bitrate, and ReplayGain tags for a track on demand.
      */
-    suspend fun inspectExtendedAudioSpecs(contentUriString: String): ExtendedAudioSpecs = withContext(Dispatchers.IO) {
+    suspend fun inspectExtendedAudioSpecs(
+        contentUriString: String,
+        filePath: String = ""
+    ): ExtendedAudioSpecs = withContext(Dispatchers.IO) {
         var bitrateKbps = 0
         var sampleRateHz = 44100
         var channels = 2
         var genre: String? = null
+        var replayGainDb = 0f
         val uri = Uri.parse(contentUriString)
 
         val retriever = MediaMetadataRetriever()
@@ -293,6 +316,8 @@ class MediaStoreScanner @Inject constructor(
                 sampleRateHz = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_SAMPLERATE)?.toIntOrNull() ?: 44100
             }
             genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)?.trim()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
         } finally {
             runCatching { retriever.release() }
@@ -313,17 +338,44 @@ class MediaStoreScanner @Inject constructor(
                     bitrateKbps = format.getInteger(MediaFormat.KEY_BIT_RATE) / 1000
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
         } finally {
             runCatching { extractor.release() }
+        }
+
+        if (filePath.isNotBlank()) {
+            val file = File(filePath)
+            if (file.exists() && file.canRead()) {
+                replayGainDb = runCatching {
+                    val tag = AudioFileIO.read(file).tag
+                    val rawGain = listOf(
+                        "REPLAYGAIN_TRACK_GAIN",
+                        "replaygain_track_gain",
+                        "REPLAYGAIN_ALBUM_GAIN",
+                        "replaygain_album_gain"
+                    ).firstNotNullOfOrNull { key -> tag?.getFirst(key)?.takeIf { it.isNotBlank() } }
+                    parseReplayGainDb(rawGain)
+                }.getOrDefault(0f)
+            }
         }
 
         ExtendedAudioSpecs(
             bitrateKbps = bitrateKbps.coerceAtLeast(0),
             sampleRateHz = sampleRateHz.coerceAtLeast(8000),
             channels = channels.coerceIn(1, 8),
-            replayGainDb = 0f,
+            replayGainDb = replayGainDb.coerceIn(-18f, 18f),
             genre = genre
         )
+    }
+
+    private fun parseReplayGainDb(raw: String?): Float {
+        if (raw.isNullOrBlank()) return 0f
+        val numeric = raw.trim()
+            .replace("dB", "", ignoreCase = true)
+            .replace("+", "")
+            .trim()
+        return numeric.toFloatOrNull() ?: 0f
     }
 }

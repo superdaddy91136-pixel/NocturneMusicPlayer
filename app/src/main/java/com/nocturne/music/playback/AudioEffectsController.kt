@@ -6,6 +6,9 @@ import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
 import com.nocturne.music.model.EqualizerBand
 import com.nocturne.music.model.EqualizerState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
@@ -24,6 +27,9 @@ class AudioEffectsController @Inject constructor() {
     private var normalizationPreampDb: Float = 0f
     private var trackReplayGainDb: Float = 0f
 
+    private val _boundSessionId = MutableStateFlow(0)
+    val boundSessionId: StateFlow<Int> = _boundSessionId.asStateFlow()
+
     @Synchronized
     fun bindToAudioSession(audioSessionId: Int, initialState: EqualizerState): EqualizerState {
         if (audioSessionId <= 0) return initialState
@@ -34,6 +40,7 @@ class AudioEffectsController @Inject constructor() {
 
         releaseEffects()
         currentSessionId = audioSessionId
+        _boundSessionId.value = audioSessionId
 
         return try {
             equalizer = Equalizer(0, audioSessionId).apply {
@@ -164,5 +171,6 @@ class AudioEffectsController @Inject constructor() {
         virtualizer = null
         loudnessEnhancer = null
         currentSessionId = 0
+        _boundSessionId.value = 0
     }
 }

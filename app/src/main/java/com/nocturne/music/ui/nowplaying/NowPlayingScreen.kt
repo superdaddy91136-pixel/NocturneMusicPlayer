@@ -15,7 +15,6 @@ import androidx.activity.ComponentActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -26,9 +25,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,8 +52,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -63,6 +66,7 @@ import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
@@ -86,6 +90,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -109,12 +114,14 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.music.designsystem.LocalArtworkAtmosphere
 import com.nocturne.music.designsystem.NocturnePalette
 import com.nocturne.music.model.LyricsDocument
@@ -126,7 +133,8 @@ import com.nocturne.music.model.UserSettings
 import com.nocturne.music.ui.components.ArtworkImage
 import com.nocturne.music.ui.components.FavoriteButton
 import com.nocturne.music.ui.components.NowPlayingEqualizerBars
-import kotlinx.coroutines.delay
+import com.nocturne.music.ui.lyrics.SynchronizedLyricsView
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -197,7 +205,12 @@ fun NowPlayingScreen(
     onNavigateToAlbum: (Long) -> Unit,
     onNavigateToArtist: (Long) -> Unit,
     onToggleLyricsMode: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    positionMsFlow: StateFlow<Long>? = null,
+    onToggleAbLoop: () -> Unit = {},
+    onClearAbLoop: () -> Unit = {},
+    onExportLrcClick: (() -> Unit)? = null,
+    onSaveQueueAsPlaylist: () -> Unit = {}
 ) {
     val song = playbackState.currentSong ?: return
     val atmosphere = LocalArtworkAtmosphere.current
@@ -234,19 +247,44 @@ fun NowPlayingScreen(
             .background(NocturnePalette.AmoledBlack)
             .pointerInput(Unit) { detectTapGestures { } }
     ) {
-        // Fixed, opaque dynamic background gradient
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            animatedColor,
-                            NocturnePalette.AmoledBlack
-                        )
-                    )
+        // Dynamic background respecting DynamicBackgroundStyle
+        when (userSettings.dynamicBackgroundStyle) {
+            com.nocturne.music.model.DynamicBackgroundStyle.PURE_AMOLED -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(NocturnePalette.AmoledBlack)
                 )
-        )
+            }
+            com.nocturne.music.model.DynamicBackgroundStyle.DEEP_MATTE -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    animatedColor.copy(alpha = 0.55f),
+                                    NocturnePalette.AmoledBlack
+                                )
+                            )
+                        )
+                )
+            }
+            com.nocturne.music.model.DynamicBackgroundStyle.LIQUID_AMBIENT -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    animatedColor,
+                                    NocturnePalette.AmoledBlack
+                                )
+                            )
+                        )
+                )
+            }
+        }
 
         Column(
             modifier = Modifier
@@ -257,10 +295,12 @@ fun NowPlayingScreen(
             // Pinned top bar (does not scroll)
             NowPlayingTopBar(
                 playbackSpeed = playbackState.playbackSpeed,
+                hasLyricsToExport = lyricsDocument.lines.isNotEmpty() || lyricsDocument.rawText.isNotBlank(),
                 onCollapse = onCollapse,
                 onOpenPlaybackSpeed = onOpenPlaybackSpeed,
                 onOpenEqualizer = onOpenEqualizer,
                 onEditArtworkClick = onEditArtworkClick,
+                onExportLrcClick = onExportLrcClick,
                 onOpenQueue = { showQueueSheet = true },
                 onMoreClick = { onOpenTrackContext(song) },
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
@@ -291,14 +331,20 @@ fun NowPlayingScreen(
                             label = "artworkLyricsToggle"
                         ) { showLyrics ->
                             if (showLyrics) {
-                                InteractiveLyricsStage(
-                                    song = song,
+                                SynchronizedLyricsView(
                                     lyricsDocument = lyricsDocument,
                                     isLoading = isLoadingLyrics,
                                     currentPositionMs = playbackState.positionMs,
+                                    positionMsFlow = positionMsFlow,
+                                    fontSizePreference = userSettings.lyricsFontSize,
+                                    wordLevelKaraokeEnabled = userSettings.wordLevelKaraokeHighlight,
                                     onSeekToLine = onSeekTo,
                                     onImportLrcClick = onImportLrcClick,
+                                    onEditLyricsClick = onEditLyricsClick,
                                     onFetchOnlineClick = onFetchOnlineLyricsClick,
+                                    onExportLrcClick = if (lyricsDocument.lines.isNotEmpty() || lyricsDocument.rawText.isNotBlank()) onExportLrcClick else null,
+                                    onAdjustOffsetMs = onAdjustLyricsOffsetMs,
+                                    compactMode = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .aspectRatio(1f)
@@ -458,81 +504,52 @@ fun NowPlayingScreen(
                                     )
                                 }
                             }
+
+                            val abLabel = when {
+                                playbackState.abLoopStartMs != null && playbackState.abLoopEndMs != null ->
+                                    "A ${TimeFormatUtils.formatDurationMillis(playbackState.abLoopStartMs)} • B ${TimeFormatUtils.formatDurationMillis(playbackState.abLoopEndMs)}"
+                                playbackState.abLoopStartMs != null ->
+                                    "A ${TimeFormatUtils.formatDurationMillis(playbackState.abLoopStartMs)} → B?"
+                                else -> "A–B"
+                            }
+                            val abHighlighted = playbackState.abLoopStartMs != null
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (playbackState.isAbLoopActive) NocturnePalette.EmeraldGlow.copy(alpha = 0.22f)
+                                        else if (abHighlighted) NocturnePalette.WarmAmber.copy(alpha = 0.18f)
+                                        else NocturnePalette.GlassSurfaceMedium
+                                    )
+                                    .combinedClickable(
+                                        onClick = onToggleAbLoop,
+                                        onLongClick = onClearAbLoop
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = abLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = when {
+                                        playbackState.isAbLoopActive -> NocturnePalette.EmeraldGlow
+                                        abHighlighted -> NocturnePalette.WarmAmber
+                                        else -> NocturnePalette.TextSecondary
+                                    }
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        // Progress Scrub Bar & Timestamps
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            var barWidth by remember { mutableStateOf(0) }
-                            val displayedFraction = playbackState.progressFraction
-                            val displayedPositionMs = playbackState.positionMs
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(32.dp)
-                                    .onSizeChanged { barWidth = it.width }
-                                    .pointerInput(playbackState.durationMs) {
-                                        detectTapGestures(
-                                            onTap = { offset ->
-                                                if (barWidth > 0) {
-                                                    val fraction = (offset.x / barWidth).coerceIn(0f, 1f)
-                                                    val targetMs = (fraction * playbackState.durationMs).roundToLong()
-                                                    onSeekTo(targetMs)
-                                                }
-                                            }
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(3.dp)
-                                        .clip(RoundedCornerShape(1.5.dp))
-                                        .background(Color.White.copy(alpha = 0.14f))
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(displayedFraction.coerceIn(0f, 1f))
-                                        .height(3.dp)
-                                        .align(Alignment.CenterStart)
-                                        .clip(RoundedCornerShape(1.5.dp))
-                                        .background(Color.White)
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(displayedFraction.coerceIn(0f, 1f))
-                                        .height(3.dp)
-                                        .align(Alignment.CenterStart),
-                                    contentAlignment = Alignment.CenterEnd
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(14.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White)
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = TimeFormatUtils.formatDurationMillis(displayedPositionMs),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = NocturnePalette.TextSecondary
-                                )
-                                Text(
-                                    text = TimeFormatUtils.formatDurationMillis((playbackState.durationMs - displayedPositionMs).coerceAtLeast(0L)),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = NocturnePalette.TextMuted
-                                )
-                            }
-                        }
+                        // Progress Scrub Bar & Timestamps (isolated position collector)
+                        NowPlayingScrubBar(
+                            durationMs = playbackState.durationMs,
+                            fallbackPositionMs = playbackState.positionMs,
+                            positionMsFlow = positionMsFlow,
+                            onSeekTo = onSeekTo,
+                            abLoopStartMs = playbackState.abLoopStartMs,
+                            abLoopEndMs = playbackState.abLoopEndMs
+                        )
 
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -746,7 +763,11 @@ fun NowPlayingScreen(
                         val permissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
                             androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
                         ) { granted ->
-                            showDeviceMenu = true
+                            if (granted) {
+                                showDeviceMenu = true
+                            } else {
+                                onPostStatusMessage("Bluetooth permission is needed to list Bluetooth audio devices")
+                            }
                         }
 
                         Box {
@@ -837,21 +858,23 @@ fun NowPlayingScreen(
                                         } else null,
                                         onClick = {
                                             showDeviceMenu = false
-                                            if (!isCurrent) {
-                                                var switched = false
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                                    try {
-                                                        switched = audioManager.setCommunicationDevice(device)
-                                                    } catch (_: Exception) {}
-                                                }
-                                                if (!switched && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                                    try {
-                                                        val intent = Intent("com.android.settings.panel.action.MEDIA_OUTPUT").apply {
-                                                            putExtra("com.android.settings.panel.extra.PACKAGE_NAME", context.packageName)
+                                            val openedPanel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                runCatching {
+                                                    val intent = Intent("com.android.settings.panel.action.MEDIA_OUTPUT").apply {
+                                                        putExtra("com.android.settings.panel.extra.PACKAGE_NAME", context.packageName)
+                                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                                    }
+                                                    context.startActivity(intent)
+                                                    true
+                                                }.getOrDefault(false)
+                                            } else false
+                                            if (!openedPanel) {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
                                                             flags = Intent.FLAG_ACTIVITY_NEW_TASK
                                                         }
-                                                        context.startActivity(intent)
-                                                    } catch (_: Exception) {}
+                                                    )
                                                 }
                                             }
                                         }
@@ -928,10 +951,12 @@ fun NowPlayingScreen(
                         lyricsDocument = lyricsDocument,
                         isLoading = isLoadingLyrics,
                         currentPositionMs = playbackState.positionMs,
+                        positionMsFlow = positionMsFlow,
                         showLyricsInArtworkSpot = showLyricsInArtworkSpot,
                         onToggleLyricsMode = {
-                            showLyricsInArtworkSpot = !showLyricsInArtworkSpot
                             if (showLyricsInArtworkSpot) {
+                                showLyricsInArtworkSpot = false
+                            } else {
                                 coroutineScope.launch { listState.scrollToItem(0) }
                                 onToggleLyricsMode()
                             }
@@ -973,7 +998,8 @@ fun NowPlayingScreen(
                             showQueueSheet = false
                         },
                         onMoveQueueItem = onMoveQueueItem,
-                        onRemoveQueueItem = onRemoveQueueItem
+                        onRemoveQueueItem = onRemoveQueueItem,
+                        onSaveQueueAsPlaylist = onSaveQueueAsPlaylist
                     )
                 }
             }
@@ -984,10 +1010,12 @@ fun NowPlayingScreen(
 @Composable
 private fun NowPlayingTopBar(
     playbackSpeed: Float,
+    hasLyricsToExport: Boolean,
     onCollapse: () -> Unit,
     onOpenPlaybackSpeed: () -> Unit,
     onOpenEqualizer: () -> Unit,
     onEditArtworkClick: () -> Unit,
+    onExportLrcClick: (() -> Unit)?,
     onOpenQueue: () -> Unit,
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -1108,6 +1136,50 @@ private fun NowPlayingTopBar(
                         onEditArtworkClick()
                     }
                 )
+                if (hasLyricsToExport && onExportLrcClick != null) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                "Export .LRC lyrics",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = NocturnePalette.TextPrimary
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = NocturnePalette.EmeraldGlow,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onExportLrcClick()
+                        }
+                    )
+                }
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            "Song details",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = NocturnePalette.TextPrimary
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = NocturnePalette.EmeraldGlow,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onMoreClick()
+                    }
+                )
             }
         }
     }
@@ -1123,11 +1195,18 @@ private fun LyricsCardPreview(
     onSeekToLine: (Long) -> Unit,
     onImportLrcClick: () -> Unit,
     onFetchOnlineClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    positionMsFlow: StateFlow<Long>? = null
 ) {
-    val leadPositionMs = currentPositionMs + 200L
-    val activeLineIndex = remember(lyricsDocument, leadPositionMs) {
-        lyricsDocument.findActiveLineIndex(leadPositionMs).coerceAtLeast(0)
+    val positionState = if (positionMsFlow != null) {
+        positionMsFlow.collectAsStateWithLifecycle()
+    } else {
+        rememberUpdatedState(currentPositionMs)
+    }
+    val activeLineIndex by remember(lyricsDocument) {
+        derivedStateOf {
+            lyricsDocument.findActiveLineIndex(positionState.value + 200L).coerceAtLeast(0)
+        }
     }
 
     Box(
@@ -1258,222 +1337,6 @@ private fun LyricsCardPreview(
 }
 
 @Composable
-fun InteractiveLyricsStage(
-    song: Song,
-    lyricsDocument: LyricsDocument,
-    isLoading: Boolean,
-    currentPositionMs: Long,
-    onSeekToLine: (Long) -> Unit,
-    onImportLrcClick: () -> Unit,
-    onFetchOnlineClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val listState = rememberLazyListState()
-    val leadPositionMs = currentPositionMs + 200L
-    val activeLineIndex = remember(lyricsDocument, leadPositionMs) {
-        lyricsDocument.findActiveLineIndex(leadPositionMs).coerceAtLeast(0)
-    }
-
-    var userManualScrollActive by remember { mutableStateOf(false) }
-    var lastManualInteractionMs by remember { mutableLongStateOf(0L) }
-    var containerHeight by remember { mutableStateOf(0) }
-    val density = LocalDensity.current
-    val verticalPadding = remember(containerHeight) {
-        if (containerHeight > 0) with(density) { (containerHeight / 2).toDp() } else 140.dp
-    }
-
-    val nestedScrollConnection = remember {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput) {
-                    userManualScrollActive = true
-                    lastManualInteractionMs = System.currentTimeMillis()
-                }
-                return Offset.Zero
-            }
-        }
-    }
-
-    // Resume auto-follow 3 seconds after touch/fling ends
-    LaunchedEffect(userManualScrollActive, lastManualInteractionMs) {
-        if (userManualScrollActive) {
-            delay(3000L)
-            userManualScrollActive = false
-        }
-    }
-
-    // When lyrics view opens or song changes, center active line right away
-    LaunchedEffect(song.id, lyricsDocument.songId) {
-        if (lyricsDocument.isSynced && activeLineIndex >= 0) {
-            listState.scrollToItem(activeLineIndex, scrollOffset = 0)
-        }
-    }
-
-    // Smooth center-aligned follow scroll logic
-    LaunchedEffect(activeLineIndex, containerHeight) {
-        if (!userManualScrollActive && lyricsDocument.isSynced && activeLineIndex >= 0) {
-            val layoutInfo = listState.layoutInfo
-            val viewportHeight = layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset
-            if (viewportHeight == 0) return@LaunchedEffect
-
-            val viewportCenter = layoutInfo.viewportStartOffset + viewportHeight / 2
-            val visibleItems = layoutInfo.visibleItemsInfo
-            val targetItem = visibleItems.find { it.index == activeLineIndex }
-
-            if (targetItem == null || abs(activeLineIndex - listState.firstVisibleItemIndex) > 6) {
-                listState.scrollToItem(activeLineIndex, scrollOffset = 0)
-            } else {
-                val itemCenter = targetItem.offset + targetItem.size / 2
-                val distance = itemCenter - viewportCenter
-                if (distance != 0) {
-                    listState.animateScrollBy(
-                        value = distance.toFloat(),
-                        animationSpec = tween(
-                            durationMillis = 500,
-                            easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    Box(
-        modifier = modifier
-            .onSizeChanged { containerHeight = it.height }
-            .drawWithCache {
-                val brush = Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, Color.White, Color.White, Color.Transparent),
-                    startY = 0f,
-                    endY = size.height
-                )
-                onDrawWithContent {
-                    drawContent()
-                }
-            }
-    ) {
-        when {
-            isLoading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-            }
-            lyricsDocument.isSynced && lyricsDocument.lines.isNotEmpty() -> {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(vertical = verticalPadding),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .nestedScroll(nestedScrollConnection)
-                ) {
-                    itemsIndexed(
-                        items = lyricsDocument.lines,
-                        key = { _, line -> line.startTimeMs }
-                    ) { index, line ->
-                        val isActive = index == activeLineIndex
-                        val textColor by animateColorAsState(
-                            targetValue = if (isActive) Color.White else Color.White.copy(alpha = 0.45f),
-                            animationSpec = tween(250),
-                            label = "interactiveTextColor"
-                        )
-                        val scale by animateFloatAsState(
-                            targetValue = if (isActive) 1.04f else 1.0f,
-                            animationSpec = tween(250),
-                            label = "interactiveTextScale"
-                        )
-
-                        Text(
-                            text = line.text.ifBlank { " " },
-                            style = MaterialTheme.typography.headlineSmall.copy(
-                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
-                                fontSize = 23.sp
-                            ),
-                            color = textColor,
-                            textAlign = TextAlign.Start,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    transformOrigin = TransformOrigin(0f, 0.5f)
-                                }
-                                .clickable { onSeekToLine(line.startTimeMs) }
-                                .padding(horizontal = 4.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-            }
-            !lyricsDocument.isSynced && lyricsDocument.rawText.isNotBlank() -> {
-                LazyColumn(
-                    contentPadding = PaddingValues(vertical = 20.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .nestedScroll(nestedScrollConnection)
-                ) {
-                    item {
-                        Text(
-                            text = lyricsDocument.rawText,
-                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp),
-                            color = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp)
-                        )
-                    }
-                }
-            }
-            else -> {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = "No lyrics found",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = NocturnePalette.TextMuted
-                    )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White.copy(alpha = 0.18f))
-                                .clickable(onClick = onFetchOnlineClick)
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = "Search Online",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = Color.White
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White.copy(alpha = 0.18f))
-                                .clickable(onClick = onImportLrcClick)
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = "Import .LRC",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = Color.White
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun ArtworkShowcaseStage(
     song: Song,
     smoothTransitions: Boolean,
@@ -1551,9 +1414,13 @@ private fun NowPlayingQueueStage(
     isPlaying: Boolean,
     onSelectQueueIndex: (Int) -> Unit,
     onMoveQueueItem: (Int, Int) -> Unit,
-    onRemoveQueueItem: (Int) -> Unit
+    onRemoveQueueItem: (Int) -> Unit,
+    onSaveQueueAsPlaylist: () -> Unit
 ) {
     val listState = rememberLazyListState()
+    var draggedIndex by remember { mutableStateOf<Int?>(null) }
+    var dragDeltaY by remember { mutableFloatStateOf(0f) }
+    var rowHeightPx by remember { mutableIntStateOf(160) }
 
     // Intercept unconsumed vertical scroll delta so list scrolling never triggers bottom sheet dismissal
     val queueNestedScrollConnection = remember {
@@ -1587,17 +1454,42 @@ private fun NowPlayingQueueStage(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Playback Queue (${queue.size} tracks)",
-                style = MaterialTheme.typography.titleMedium,
-                color = NocturnePalette.TextPrimary
-            )
-            if (currentIndex >= 0) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Playing #${currentIndex + 1}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White
+                    text = "Playback Queue (${queue.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NocturnePalette.TextPrimary
                 )
+                if (currentIndex >= 0) {
+                    Text(
+                        text = "Playing #${currentIndex + 1} • Drag handle to reorder",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NocturnePalette.TextMuted
+                    )
+                }
+            }
+            if (queue.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(NocturnePalette.EmeraldGlow.copy(alpha = 0.16f))
+                        .clickable(onClick = onSaveQueueAsPlaylist)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        contentDescription = "Save Queue as Playlist",
+                        tint = NocturnePalette.EmeraldGlow,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Save",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NocturnePalette.EmeraldGlow
+                    )
+                }
             }
         }
 
@@ -1616,17 +1508,72 @@ private fun NowPlayingQueueStage(
                 key = { idx, item -> "${item.id}_$idx" }
             ) { index, item ->
                 val isCurrent = index == currentIndex
+                val isDragging = draggedIndex == index
+                val translationOffset = if (isDragging) dragDeltaY else 0f
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onSizeChanged { if (it.height > 0) rowHeightPx = it.height }
+                        .graphicsLayer {
+                            translationY = translationOffset
+                            if (isDragging) {
+                                scaleX = 1.02f
+                                scaleY = 1.02f
+                            }
+                        }
                         .clip(RoundedCornerShape(12.dp))
                         .background(
-                            if (isCurrent) Color.White.copy(alpha = 0.16f) else Color.Transparent
+                            when {
+                                isDragging -> Color.White.copy(alpha = 0.24f)
+                                isCurrent -> Color.White.copy(alpha = 0.16f)
+                                else -> Color.Transparent
+                            }
                         )
                         .clickable { onSelectQueueIndex(index) }
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DragHandle,
+                        contentDescription = "Drag to reorder",
+                        tint = if (isDragging) Color.White else NocturnePalette.TextMuted,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .padding(end = 6.dp)
+                            .pointerInput(index, queue.size) {
+                                detectVerticalDragGestures(
+                                    onDragStart = {
+                                        draggedIndex = index
+                                        dragDeltaY = 0f
+                                    },
+                                    onVerticalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        dragDeltaY += dragAmount
+                                        val activeIdx = draggedIndex ?: return@detectVerticalDragGestures
+                                        val stepPx = rowHeightPx.coerceAtLeast(100).toFloat()
+                                        if (dragDeltaY > stepPx * 0.7f && activeIdx + 1 < queue.size) {
+                                            onMoveQueueItem(activeIdx, activeIdx + 1)
+                                            draggedIndex = activeIdx + 1
+                                            dragDeltaY -= stepPx
+                                        } else if (dragDeltaY < -stepPx * 0.7f && activeIdx - 1 >= 0) {
+                                            onMoveQueueItem(activeIdx, activeIdx - 1)
+                                            draggedIndex = activeIdx - 1
+                                            dragDeltaY += stepPx
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        draggedIndex = null
+                                        dragDeltaY = 0f
+                                    },
+                                    onDragCancel = {
+                                        draggedIndex = null
+                                        dragDeltaY = 0f
+                                    }
+                                )
+                            }
+                    )
+
                     if (isCurrent) {
                         NowPlayingEqualizerBars(
                             isPlaying = isPlaying,
@@ -1685,6 +1632,149 @@ private fun NowPlayingQueueStage(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun NowPlayingScrubBar(
+    durationMs: Long,
+    fallbackPositionMs: Long,
+    positionMsFlow: StateFlow<Long>?,
+    onSeekTo: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    abLoopStartMs: Long? = null,
+    abLoopEndMs: Long? = null
+) {
+    val livePosMs = if (positionMsFlow != null) {
+        positionMsFlow.collectAsStateWithLifecycle().value
+    } else {
+        fallbackPositionMs
+    }
+    Column(modifier = modifier.fillMaxWidth()) {
+        var barWidth by remember { mutableStateOf(0) }
+        var isScrubbing by remember { mutableStateOf(false) }
+        var scrubFraction by remember { mutableFloatStateOf(0f) }
+
+        val displayedFraction = if (isScrubbing) {
+            scrubFraction
+        } else if (durationMs > 0L) {
+            (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val displayedPositionMs = if (isScrubbing) {
+            (scrubFraction * durationMs).roundToLong()
+        } else {
+            livePosMs
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .onSizeChanged { barWidth = it.width }
+                .pointerInput(durationMs) {
+                    detectTapGestures(
+                        onTap = { offset ->
+                            if (barWidth > 0) {
+                                val fraction = (offset.x / barWidth).coerceIn(0f, 1f)
+                                onSeekTo((fraction * durationMs).roundToLong())
+                            }
+                        }
+                    )
+                }
+                .pointerInput(durationMs) {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            isScrubbing = true
+                            if (barWidth > 0) {
+                                scrubFraction = (offset.x / barWidth).coerceIn(0f, 1f)
+                            }
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            if (barWidth > 0) {
+                                scrubFraction = (change.position.x / barWidth).coerceIn(0f, 1f)
+                            }
+                        },
+                        onDragEnd = {
+                            isScrubbing = false
+                            onSeekTo((scrubFraction * durationMs).roundToLong())
+                        },
+                        onDragCancel = {
+                            isScrubbing = false
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(1.5.dp))
+                    .background(Color.White.copy(alpha = 0.14f))
+            )
+            if (durationMs > 0L && abLoopStartMs != null) {
+                val aFrac = (abLoopStartMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                val bFrac = abLoopEndMs?.let { (it.toFloat() / durationMs.toFloat()).coerceIn(aFrac, 1f) }
+                if (bFrac != null && bFrac > aFrac) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(bFrac)
+                            .height(5.dp)
+                            .align(Alignment.CenterStart)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(if (bFrac > 0f) ((bFrac - aFrac) / bFrac).coerceIn(0f, 1f) else 0f)
+                                .height(5.dp)
+                                .align(Alignment.CenterEnd)
+                                .clip(RoundedCornerShape(2.5.dp))
+                                .background(NocturnePalette.EmeraldGlow.copy(alpha = 0.55f))
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(displayedFraction.coerceIn(0f, 1f))
+                    .height(3.dp)
+                    .align(Alignment.CenterStart)
+                    .clip(RoundedCornerShape(1.5.dp))
+                    .background(Color.White)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(displayedFraction.coerceIn(0f, 1f))
+                    .height(3.dp)
+                    .align(Alignment.CenterStart),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = TimeFormatUtils.formatDurationMillis(displayedPositionMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isScrubbing) Color.White else NocturnePalette.TextSecondary
+            )
+            Text(
+                text = TimeFormatUtils.formatDurationMillis((durationMs - displayedPositionMs).coerceAtLeast(0L)),
+                style = MaterialTheme.typography.labelSmall,
+                color = NocturnePalette.TextMuted
+            )
         }
     }
 }
